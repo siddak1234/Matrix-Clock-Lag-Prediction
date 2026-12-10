@@ -1,0 +1,168 @@
+{
+ "phase": 2,
+ "pins": "docs/phases.md, Phase 2 (committed before any Phase 2 run)",
+ "common": {
+  "rate": 2000,
+  "workers": 4,
+  "snapshot_count": 1000000,
+  "split": "none"
+ },
+ "batches": {
+  "T": {
+   "purpose": "one short test of the batch runner; never analysed",
+   "kind": "test",
+   "fault": "none",
+   "duration": 30,
+   "slots": [
+    {
+     "slot": "T1",
+     "seed": 9001
+    },
+    {
+     "slot": "T2",
+     "seed": 9002
+    }
+   ]
+  },
+  "A": {
+   "purpose": "fault-free band and latency target",
+   "kind": "faultfree",
+   "fault": "none",
+   "duration": 180,
+   "slots": [
+    {
+     "slot": "A01",
+     "seed": 201
+    },
+    {
+     "slot": "A02",
+     "seed": 202
+    },
+    {
+     "slot": "A03",
+     "seed": 203
+    },
+    {
+     "slot": "A04",
+     "seed": 204
+    },
+    {
+     "slot": "A05",
+     "seed": 205
+    },
+    {
+     "slot": "A06",
+     "seed": 206
+    },
+    {
+     "slot": "A07",
+     "seed": 207
+    },
+    {
+     "slot": "A08",
+     "seed": 208
+    },
+    {
+     "slot": "A09",
+     "seed": 209
+    },
+    {
+     "slot": "A10",
+     "seed": 210
+    }
+   ]
+  },
+  "B": {
+   "purpose": "fault runs judged by the lead rule",
+   "kind": "fault",
+   "fault": "netem",
+   "top": 20,
+   "ramp_scale": 1.0,
+   "duration": 180,
+   "slots": [
+    {
+     "slot": "B1",
+     "seed": 101,
+     "member": "etcd3",
+     "expected_role": "follower"
+    },
+    {
+     "slot": "B2",
+     "seed": 109,
+     "member": "etcd2",
+     "expected_role": "leader"
+    },
+    {
+     "slot": "B3",
+     "seed": 102,
+     "member": "etcd1",
+     "expected_role": "follower"
+    },
+    {
+     "slot": "B4",
+     "seed": 103,
+     "member": "etcd3",
+     "expected_role": "follower"
+    },
+    {
+     "slot": "B5",
+     "seed": 110,
+     "member": "etcd2",
+     "expected_role": "leader"
+    },
+    {
+     "slot": "B6",
+     "seed": 104,
+     "member": "etcd1",
+     "expected_role": "follower"
+    }
+   ]
+  },
+  "C": {
+   "purpose": "the plan's one slowdown: same seeds, ramp doubled; only if B does not pass",
+   "kind": "fault",
+   "fault": "netem",
+   "top": 20,
+   "ramp_scale": 2.0,
+   "duration": 300,
+   "slots": [
+    {
+     "slot": "C1",
+     "seed": 101,
+     "member": "etcd3",
+     "expected_role": "follower"
+    },
+    {
+     "slot": "C2",
+     "seed": 109,
+     "member": "etcd2",
+     "expected_role": "leader"
+    },
+    {
+     "slot": "C3",
+     "seed": 102,
+     "member": "etcd1",
+     "expected_role": "follower"
+    },
+    {
+     "slot": "C4",
+     "seed": 103,
+     "member": "etcd3",
+     "expected_role": "follower"
+    },
+    {
+     "slot": "C5",
+     "seed": 110,
+     "member": "etcd2",
+     "expected_role": "leader"
+    },
+    {
+     "slot": "C6",
+     "seed": 104,
+     "member": "etcd1",
+     "expected_role": "follower"
+    }
+   ]
+  }
+ }
+}

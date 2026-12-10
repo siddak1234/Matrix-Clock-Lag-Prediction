@@ -4,3 +4,9 @@ numpy==2.3.3
 pandas==2.3.2
 pyarrow==24.0.0
 matplotlib==3.10.6
+# Phase 3 model (gradient-boosted trees) and its dependencies, pinned before Phase 2
+# so Phases 2 and 3 share one environment (versions as installed globally, 9 Dec 2026)
+scikit-learn==1.7.2
+scipy==1.16.2
+joblib==1.5.2
+threadpoolctl==3.6.0

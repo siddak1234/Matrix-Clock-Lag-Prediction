@@ -17,8 +17,10 @@ A random-score baseline must fail.
 | Term | Definition | Value |
 | --- | --- | --- |
 | Impact | 1.44% or more of client requests over the latency target in a 10 s window | |
-| Latency target | The fault-free 99.9th percentile, or the 99th if that proves unstable | ___ ms at the ___ percentile (Phase 2) |
+| Latency target | The fault-free 99.9th percentile, or the 99th if that proves unstable. Pooled over requests sent 30–180 s in the fault-free runs, with failures as +inf. Stability is judged by the hold-one-run-out test (Phase 2, P7) | ___ ms at the ___ percentile (Phase 2) |
 | Warning | An alert that starts after the fault begins and at least 10 s before impact | |
+| Fault begins | When the first delay step takes effect: the `t_after_ns` of the first `fault_step` event (Phase 2, P5) | |
+| Impact, computed | Trailing 10 s windows evaluated every second over all members' requests, placed by intended send time ([k−10, k)). Failed requests count as over target (Phase 2, P6) | |
 | False alarm | An alert in fault-free time | |
 | Simple baselines | A threshold on client latency, and a threshold on the machine reading the fault touches | Reading: ping round-trip time to each member, once a second (Phase 1) |
 | Random-score baseline | Random scores passed through the same alert rule | |
@@ -26,7 +28,7 @@ A random-score baseline must fail.
 
 ## Data (from the plan)
 
-- **Fault:** network delay (netem) on all of one member's traffic, in both directions (Phase 1, D6). Severity is the one-way delay per side in whole ms. The member is chosen at random. The fault starts 30 to 60 s into the run and rises over 60 to 120 s (unless Phase 2 slows the ramp) to ___ ms (set in Phase 2).
+- **Fault:** network delay (netem) on all of one member's traffic, in both directions (Phase 1, D6). Severity is the one-way delay per side in whole ms. The member is chosen at random. The fault starts 30 to 60 s into the run and rises over 60 to 120 s (120 to 240 s if Phase 2 slows the ramp) to 20 ms (C1, approved 10 Dec 2026).
 - **Fault runs:** 90 in total, 60 to train and validate and 30 held out.
 - **Fault-free time:** 4.5 hours, 3 of them held out.
 - **Assignment:** by run ID before the night. Schedule file ___, seed ___.
@@ -36,9 +38,9 @@ A random-score baseline must fail.
 
 The plan leaves these open, and each needs one written answer. (bg) marks a suggestion from the planning doc's background tab.
 
-1. **Impact line if the 99th percentile is used.**
-   - 1.44% is 14.4 times the 0.1% allowed at 99.9%. At the 99th percentile the same multiple is 14.4% (bg).
-   - Keeping 1.44% would fail: it would be crossed by chance in about 8% of fault-free windows (our derivation).
+1. **Impact line if the 99th percentile is used: 14.4% (settled 10 Dec 2026, C3).**
+   - 1.44% is 14.4 times the 0.1% allowed at 99.9%. At the 99th percentile the same multiple is 14.4% (bg). This amends the plan's literal 1.44% for the fallback case only, and the author approved it.
+   - Correction: the earlier reason, "crossed by chance in about 8% of windows", holds only for 1,000 requests per window. At the real 20,000 per window, the chance for independent requests is 2.5 × 10⁻⁹. The reason that stands is that latency is bursty. In each smoke run's fault-free time, a 1.44% line at that run's own 99th percentile was crossed in 4 of 38 windows, and a 14.4% line in none (verified 10 Dec 2026).
 2. **What counts as fault-free time:** fault-free runs only, or also the part of each fault run before the fault starts (bg: both).
 3. **Alerts that are neither a warning nor a false alarm:**
    - alerts that start less than 10 s before impact (bg: detection only);

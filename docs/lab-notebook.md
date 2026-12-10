@@ -68,3 +68,47 @@ One dated entry per session, oldest first: what ran, what changed, what was lear
 - **Next:**
   - You: change the Docker Desktop settings and plug in AC power. Turn off macOS updates before Phase 3.
   - Phase 2: write down its definitions first, then run 10 fault-free runs and 6 fault runs.
+
+## 2026-12-10: Phase 2 pre-registration
+
+- **Ran:** one 30 s test run through the new batch runner (`p2-T-T1-s9001`), valid and never analysed. No Phase 2 data yet.
+- **Changed:**
+  - The author approved the Phase 2 plan with every recommendation:
+    - C1: top delay 20 ms;
+    - C2: 2 leader and 4 follower faults through fixed seeds;
+    - C3: a 14.4% impact line if the target falls back to the 99th percentile;
+    - the remaining pins P1–P17 in [phases.md](phases.md);
+    - me making and pushing commit 2 and the close-out commit;
+    - pinning the Phase 3 model packages now;
+    - run data staying out of git;
+    - Kubernetes, component auto-updates, Resource Saver and macOS automatic install all off for Phases 2 and 3.
+  - Code added:
+    - `--ramp-scale` in run.py (default behaviour unchanged: seed 1 still gives etcd1, 47.076 s, 108.136 s);
+    - `harness/batch.py`;
+    - `analysis/leadcheck.py`, whose self-test passes;
+    - `harness/schedules/phase2.json`.
+  - envinfo now records non-harness containers, the macOS install settings, and scikit-learn 1.7.2, scipy 1.16.2, joblib 1.5.2 and threadpoolctl 3.6.0.
+  - Corrected the "8% of windows" reason in [pass-rule.md](pass-rule.md), item 1.
+- **On record before the pins** (P17, not evidence):
+  - On 9 Dec, a provisional lead look at the two smoke runs gave +4 s, and −8 s on the cluster gap (+4 s on the slowed member's own gap). Both runs used seed 1 (follower etcd1, top 20 ms, ramp 108 s), with the band and target each taken from one run's 40 s before the fault. Impact came at 3–4 ms per side.
+  - That look was seen before the Phase 2 pins were written. Where it could have steered a pin (which gap, the exit rule, the top delay), the pin takes the side less favourable to a lead.
+- **Learned:**
+  - **Correction to Phase 1's record.** Docker Desktop's Kubernetes was running inside the experiment's VM throughout Phase 1, unrecorded. Its control plane used about 12–16% of one CPU and 1.2 GiB of memory. Every run now records it.
+  - etcd2 won the leader election in all 5 Phase 1 runs.
+  - The Docker Desktop CLI (4.65.0) can't turn off Kubernetes, component updates or Resource Saver, so those are the author's.
+  - **Host load.** The load re-check with Kubernetes off failed at 1,000 req/s on client send lag (p99 2.15 ms), not on etcd; in Phase 1, 4,000 req/s held. The Mac's load average was 9–11 on 8 cores, from Comet (about 50% CPU), WindowServer (40–55%), Spotlight indexing (`mdworker`, 33%), iCloud sync (`cloudd`, 28%) and the macOS asset downloader (`mobileassetd`, 45%). The run rate stays at 2,000 req/s until a re-check under a quiet host.
+  - **Python environment location.** `.venv` (469 MB, 13,924 files) was also inside the iCloud-synced repo. While iCloud processed it, `fileproviderd` used about 52% CPU, and a 30 s test run had send-lag p99 3.4 ms and a 80 ms stall. The environment was rebuilt with identical pinned versions at `~/mclp-venv.noindex`, and `.venv` in the repo is now a git-ignored link to it.
+  - **Code review before commit 1** (2 reviewers, each followed by a skeptic). Fixed:
+    - the pre-fault guard now counts exits dated in the last 2 s before the fault;
+    - failures count as over target explicitly, and the target is stored unrounded;
+    - P13 gains a 100 ms cap on client stalls, environment checks at the end of each run, and a phase-wide reference for code and the macOS build;
+    - the batch runner resumes after an interruption;
+    - P13 also invalidates a run with 100 or more sends over 10 ms late in any 10 s window, so several short client stalls can't add up to fake impact;
+    - the phase reference also covers the batch runner and the schedule, and a git failure stops a batch;
+    - the analysis refuses two valid runs for one slot and stops on a non-finite target.
+    All 7 findings were confirmed by the skeptics. Only test runs existed when these were fixed.
+  - **Data location.** iCloud "Desktop & Documents" sync is on and Spotlight indexed run files, so every file a run wrote into the repo was being indexed and uploaded. Run data moved to `~/mclp-data.noindex` (copy verified identical), and `data` in the repo is now a git-ignored link to it. Checked: Spotlight does not index it.
+- **Next:**
+  - the author changes the settings, and the runner checks them;
+  - rerun the rate check with Kubernetes off;
+  - batch A, baseline, commit 2, batch B and the decision.

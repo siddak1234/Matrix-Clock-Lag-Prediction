@@ -33,11 +33,32 @@ def power() -> dict:
             "low_power_mode": int(lpm.group(1)) if lpm else None}
 
 
+def other_containers(info: dict) -> dict:
+    """Containers in the Docker VM that are not the harness's. Docker Desktop's own
+    Kubernetes runs as containers that 'docker ps' hides but 'docker info' counts."""
+    names = _out("docker", "ps", "--format", "{{.Names}}").split()
+    harness = sum(1 for n in names if n.startswith("mclp-"))
+    running = info.get("ContainersRunning")
+    return {"docker_running": running, "harness_running": harness,
+            "other_running": (running - harness) if isinstance(running, int) else None}
+
+
+def update_settings() -> dict:
+    """macOS automatic-install keys (1 = on), read without changing anything."""
+    keys = ("AutomaticallyInstallMacOSUpdates", "CriticalUpdateInstall", "ConfigDataInstall")
+    out = {}
+    for k in keys:
+        v = _out("defaults", "read", "/Library/Preferences/com.apple.SoftwareUpdate", k)
+        out[k] = int(v) if v.strip().isdigit() else v
+    return out
+
+
 def snapshot() -> dict:
     info = json.loads(_out("docker", "info", "--format", "{{json .}}") or "{}")
     ver = json.loads(_out("docker", "version", "--format", "{{json .}}") or "{}")
     pkgs = {}
-    for p in ("aiohttp", "numpy", "pandas", "pyarrow", "matplotlib"):
+    for p in ("aiohttp", "numpy", "pandas", "pyarrow", "matplotlib",
+              "scikit-learn", "scipy", "joblib", "threadpoolctl"):
         try:
             pkgs[p] = metadata.version(p)
         except metadata.PackageNotFoundError:
@@ -54,6 +75,8 @@ def snapshot() -> dict:
         "docker": {"engine": ver.get("Server", {}).get("Version"),
                    "api": ver.get("Server", {}).get("ApiVersion"),
                    "client": ver.get("Client", {}).get("Version")},
+        "containers": other_containers(info),
+        "macos_auto_install": update_settings(),
         "vm": {"ncpu": info.get("NCPU"), "mem_total_bytes": info.get("MemTotal"),
                "kernel": info.get("KernelVersion"), "cgroup_version": info.get("CgroupVersion"),
                "cgroup_driver": info.get("CgroupDriver"), "os": info.get("OperatingSystem")},

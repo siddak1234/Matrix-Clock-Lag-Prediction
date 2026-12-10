@@ -38,7 +38,7 @@ Conventions:
 | D4 | Cluster per run | A fresh cluster every run: about 1.6 s to start and 1.2 s to tear down |
 | D5 | Requests | Writes only: `POST /v3/kv/put` through etcd's JSON gateway, 10,000 keys, 128-byte values |
 | D6 | Network delay | All of the member's traffic, both directions: netem on its `eth0` and on the host-side veth. Severity is the one-way delay per side, in whole ms. Chosen for realism before any lead was measured |
-| D7 | Run data | The git-ignored `data/` folder inside the repo. This replaces "outside the repo": it is just as private and keeps paths simple |
+| D7 | Run data | `data/` in the repo, git-ignored. Since 10 Dec 2026 it is a link to `~/mclp-data.noindex`, outside the iCloud-synced Desktop and skipped by Spotlight, so runs don't upload or index their files; the harness code is unchanged |
 | D8 | tc image | `mclp-tc:1`: Alpine 3.25 with iproute2-tc 7.3.0 |
 | D9 | Snapshot interval | `--snapshot-count 1000000`. A run writes about 400,000 entries, and run.py refuses anything below rate × (duration + 20 s) |
 
@@ -63,33 +63,50 @@ Conventions:
 - [x] **Smoke run:** `data/runs/20261209-223401-smoke-s1` with its plot `run.png`. Sources for the facts above are in [phase-1-sources.md](phase-1-sources.md).
 - [x] **Notebook entry.**
 
-## Phase 2: lead check (step 2, about 1 hour, plots only)
+## Phase 2: lead check (step 2): pinned 10 Dec 2026, before any Phase 2 run
 
-**Exit:** in most of the 6 fault runs, the clock gap leaves its fault-free band at least 10 s before impact. This step also fixes the ramp's top severity and the latency target.
+**Exit (plan):** pass if, in at least 4 of the 6 fault runs, the clock gap leaves its fault-free band at least 10 s before impact.
 **If not:** slow the ramp once and repeat. If there is still no lead, stop and report it (Phase 5).
+This step also fixes the ramp's top severity and the latency target.
 
-**Pin before the runs**
+**Pins** (approved by the author on 10 Dec 2026; code: `analysis/leadcheck.py`, schedule: `harness/schedules/phase2.json`)
 
-- [ ] Which gap: plot each member's gap and the cluster maximum. Pin which one the lead is measured on.
-- [ ] What "leaves the band" means: the first second outside the fault-free range, or the first of 3 consecutive seconds outside (bg).
-- [ ] How many warm-up seconds at the start of each run are excluded.
-- [ ] "Most" of the 6 runs means at least 4.
-- [ ] What makes the 99.9th percentile "unstable", as a number. That is the trigger for using the 99th.
-- [ ] The starting ramp top severity, taken from the smoke run.
+| # | Question | Pinned answer |
+| --- | --- | --- |
+| P1 | Which gap | The cluster gap G: each second, the largest of the 3 members' gaps. Each member's gap, including the faulted member's own, is reported but never decides |
+| P2 | Band | U = the largest G over ticks 30–180 in the 10 valid fault-free runs. Only upward exits count |
+| P3 | Leaves the band | The first tick k after the fault begins with G(k−1) ≤ U and G(k), G(k+1), G(k+2) all above U, dated at k. An excursion already under way when the fault begins is not credited; the next fresh crossing is |
+| P4 | Warm-up | 30 s: the band uses ticks 30–180, and the target uses requests sent in [30, 180) s |
+| P5 | Fault begins | t1 = when the first delay step takes effect (its `t_after_ns`). Exits and impact are searched from the first whole second after t1 |
+| P6 | Impact | The first second k after the fault begins, up to the run's length, whose trailing 10 s window (requests sent in [k−10, k)) has at least 1.44% of requests over the target. All members count, and failed requests count as over. Crossings before the fault are reported and never invalidate a run |
+| P7 | Target and stability | The target is the pooled fault-free 99.9th percentile of requests sent in [30, 180) s, with failures as +inf. It is unstable if, with each run held out and the target taken from the other 9, any held-out window ending at 40–180 s reaches the line. Then the 99th percentile is used with a 14.4% line, under the same test. If that also fails, stop before any fault run |
+| P8 | Lead | Lead = impact − exit. A run leads if both exist and the lead is at least 10 s. No impact, no exit, or an exit after impact means no lead. Also reported: the delay at exit and at impact, the room (impact − t1), the faulted member's own-gap lead, the ping lead, and the lead − 2 s |
+| P9 | "Most" | At least 4 of the 6 valid fault runs. Invalid runs are rerun, never dropped |
+| P10 | Top delay (C1) | 20 ms one-way per side: the smoke-run value, set before any lead was seen. It never changes for any reason involving the gap. A run with no impact counts as no lead |
+| P11 | Ramp and the one slowdown | Start 30–60 s, ramp 60–120 s, 180 s runs. The one slowdown doubles the ramp (`--ramp-scale 2`, 120–240 s) in 300 s runs, with the same seeds, band and target. Each batch is judged alone |
+| P12 | Seeds and roles (C2) | Fault seeds 101, 109, 102, 103, 110, 104, in that order. Expected: 2 leader faults (etcd2) and 4 follower faults, because etcd2 led all 5 runs so far. A run whose actual role differs is kept and analysed by its actual role. This departs from "one member, chosen at random" (approved). Fault-free runs use labels 201–210. Seed 1 is retired, and Phase 3 seeds start at 3001 |
+| P13 | Invalid runs | Only harness or environment problems, never an outcome: a non-zero exit; failure notes; request rows ≠ scheduled; send-lag p99 > 1 ms, any client stall over 100 ms, or any 10 s window with 100 or more sends over 10 ms late (stalls that could fake impact; send times only, never latency); any missing or late second; an etcd snapshot; wall and monotonic clocks > 1 s apart; an environment pin not met at the start or the end of the run; data-producing code, the batch runner, the schedule or the macOS build differing from the phase reference, which the first batch stores; failed or short fault steps; or netem drops. Rerun once with the same seed. A second invalid run in a slot, or 3 in a batch, stops the batch. An interrupted run counts as an invalid attempt, and a batch resumes where it stopped |
+| P14 | Guard | If 2 or more fault runs leave the band before their fault begins (a fresh exit dated 31 s to floor(t1), by the P3 rule), the batch cannot pass |
+| P15 | Ping | Ping band = the largest ping RTT over ticks 30–180 in the fault-free runs, over all members. The same exit rule gives a ping lead, which is reported only |
+| P16 | Order and blinding | Commit 1 (pins and code), then batch A, then the baseline numbers, then commit 2 (pushed), then batch B (the runner prints only validity verdicts), then the analysis, run once, then batch C only by rule, then the close-out commit. Any later change is logged as a deviation, and the original result is kept |
+| P17 | Smoke runs | Never Phase 2 evidence. Their provisional look is on record in the lab notebook (10 Dec 2026) |
 
-**Runs and checks**
+**Prerequisites** (approved 10 Dec 2026; the batch runner refuses to start until the checkable ones are met)
 
-- [ ] 10 fault-free runs, giving:
-  - each member's gap band;
-  - the latency target, the fault-free 99.9th percentile.
-- [ ] If the 99th percentile is used, set the impact line at 14.4%, the same 14.4× multiple at a 99% objective (bg).
-  - Keeping 1.44% would fail: about 8% of fault-free 10 s windows of 1,000 requests would cross it by chance (our derivation, assuming independent requests).
-- [ ] 6 fault runs, one plot each: gap per member, client latency, share over target per 10 s window, the machine reading, fault steps, impact time.
-- [ ] Lead per run = impact time − the time the gap leaves its band.
-  - Also note when a threshold on the machine reading would fire. That baseline sees the fault itself.
-- [ ] If most runs show no lead: slow the ramp once (record the new length) and run 6 more fault runs. Still no lead → Phase 5.
-- [ ] Record the ramp's top severity, the latency target and the real time per run.
-- [ ] Recompute Phase 3's time from the measured run time. If it runs over one night, cut training runs only, never the 30 held-out runs or the 3 held-out fault-free hours.
+- [x] AC power, with Low Power Mode off.
+- [x] Docker Desktop's Kubernetes is off (checked 10 Dec 2026: 0 containers in the VM).
+- [x] Docker Desktop's "Automatically update components" and Resource Saver are off (confirmed by the author 10 Dec 2026; this can't be checked from here).
+- [x] macOS automatic install: stays on, by the author's decision (10 Dec 2026). It is recorded in every run. A restart during a run makes that run invalid, and it is redone under P13. If an update changes the macOS build mid-phase, the batch runner refuses to continue: Phase 2 can then go on only by redoing batch A under a new reference, logged as a deviation.
+
+**Checklist**
+
+- [ ] Commit 1: the pins, `run.py --ramp-scale`, `harness/batch.py`, `analysis/leadcheck.py` (its self-test passes), the schedule, and the Phase 3 model packages. One test run through the batch runner was valid, and it is not analysed.
+- [ ] If Kubernetes was turned off: rerun the 6-minute sustained-rate check to confirm that 2,000 req/s is still about half.
+- [ ] Batch A: 10 fault-free runs.
+- [ ] Baseline: the target, the stability test, the line, band U and the ping band. Then commit 2, pushed before any fault run.
+- [ ] Batch B: 6 fault runs. Then `analysis.leadcheck lead` decides.
+- [ ] If B does not pass: batch C, then the decision.
+- [ ] Close-out: the decision table and figures stay in `data/`. Record the notebook entry, the real time per run, and Phase 3's recomputed time, then commit.
 
 ## Phase 3: main run (step 3, one night, about 9 hours)
 

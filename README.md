@@ -8,7 +8,7 @@ The study asks whether a member's **clock gap** moves before clients feel a faul
 
 ## Status (9 Dec 2026)
 
-Phase 1 is done: the harness is built and a smoke run worked end to end. Three Settings items are left for the author, listed in [docs/phases.md](docs/phases.md). Next: Phase 2, the lead check.
+Phase 1 is done. Phase 2 (the lead check) is pinned and its code is built. Its runs start once the environment prerequisites in [docs/phases.md](docs/phases.md) are met.
 
 ## Files
 
@@ -20,8 +20,10 @@ Phase 1 is done: the harness is built and a smoke run worked end to end. Three S
 | [docs/lab-notebook.md](docs/lab-notebook.md) | One dated entry per session |
 | [docs/phase-1-sources.md](docs/phase-1-sources.md) | Facts the harness relies on, with sources and Phase 1 measurements |
 | [harness/](harness/) | The test harness: cluster, load client, collector, fault injector, run script, checks, plot |
+| [harness/batch.py](harness/batch.py), [harness/schedules/](harness/schedules/) | Unattended batch runner with validity checks, and the pre-registered run schedules |
+| [analysis/leadcheck.py](analysis/leadcheck.py) | Phase 2 lead check: the pinned definitions, applied mechanically |
 | [docker/tc/](docker/tc/) | Helper image with `tc` and `ping` (the etcd image has neither) |
-| `data/` | Run data, git-ignored |
+| `data/` | Run data, git-ignored: a link to `~/mclp-data.noindex`, outside iCloud sync and Spotlight |
 | [research/synthesis.md](research/synthesis.md) | Research review of the original proposal (8 Dec 2026). Background |
 | [research/sources.md](research/sources.md) | Every research finding with its fact-check verdict and sources |
 | [Matrix Clock Lag Prediction Proposal.pdf](Matrix%20Clock%20Lag%20Prediction%20Proposal.pdf) | The original proposal |
@@ -38,7 +40,8 @@ Phase 1 is done: the harness is built and a smoke run worked end to end. Three S
 One-time setup:
 
 ```
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+python3 -m venv ~/mclp-venv.noindex && ln -s ~/mclp-venv.noindex .venv   # outside iCloud and Spotlight
+.venv/bin/pip install -r requirements.txt
 docker build -t mclp-tc:1 docker/tc
 ```
 

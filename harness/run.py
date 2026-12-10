@@ -16,8 +16,9 @@ Outputs in data/runs/<run_id>/:
   latency_seconds.parquet  per-second latency, overall and per member
   events.jsonl             cluster, fault and cleanup events with Mac-clock times
   logs/<member>.log        each member's full log
-Time convention: tick k is the instant t0 + k s; anything counted per second
-(latency, log lines, CPU use) is labelled by the end of its window (k-1, k].
+Time convention: tick k is the instant t0 + k s. Per-second counts are labelled
+by the end of their window: requests by intended send time in [k-1, k)
+(label floor(t_s) + 1); log lines, pings and CPU-stat differences in (k-1, k].
 """
 import argparse
 import fcntl
@@ -71,9 +72,13 @@ class Events:
         self.f.flush()
 
 
-def plan_fault(rng: random.Random) -> dict:
+def plan_fault(rng: random.Random, ramp_scale: float = 1.0) -> dict:
+    """Draw order is fixed (member, start, ramp), so a seed keeps its member and
+    start at any ramp_scale and its ramp scales with it (to within 1 ms of rounding).
+    ramp_scale 2 is the plan's single permitted slowdown (Phase 2 pin)."""
     return {"member": rng.choice(MEMBERS), "start_s": round(rng.uniform(30, 60), 3),
-            "ramp_s": round(rng.uniform(60, 120), 3)}
+            "ramp_s": round(rng.uniform(60 * ramp_scale, 120 * ramp_scale), 3),
+            "ramp_scale": ramp_scale}
 
 
 def severity(args, frac: float):
@@ -309,6 +314,8 @@ def main() -> None:
     ap.add_argument("--duration", type=float, default=180)
     ap.add_argument("--seed", type=int, required=True)
     ap.add_argument("--split", default="none", help="train, val, test or none")
+    ap.add_argument("--ramp-scale", type=float, default=1.0,
+                    help="ramp length multiplier; 2 = the plan's one permitted slowdown")
     ap.add_argument("--snapshot-count", type=int, required=True)
     ap.add_argument("--keyspace", type=int, default=10000)
     ap.add_argument("--value-bytes", type=int, default=128)
@@ -320,8 +327,8 @@ def main() -> None:
         ap.error("--top must be at least 1 ms for netem")
     if args.snapshot_count <= args.rate * (args.duration + 20):
         ap.error("--snapshot-count must exceed rate x (duration + 20 s): D9 allows no snapshot in a run")
-    if args.fault != "none" and args.duration < 180:
-        ap.error("fault runs need --duration >= 180 s (start up to 60 s + ramp up to 120 s)")
+    if args.fault != "none" and args.duration < 60 + 120 * args.ramp_scale:
+        ap.error("fault runs need --duration >= 60 + 120 x ramp-scale s (latest start + longest ramp)")
 
     lock = acquire_lock()  # noqa: F841 - held for the process lifetime
     signal.signal(signal.SIGTERM, signal.default_int_handler)  # SIGTERM runs the cleanup below
@@ -330,7 +337,7 @@ def main() -> None:
     rdir = DATA_DIR / "runs" / run_id
     rdir.mkdir(parents=True, exist_ok=False)
     ev = Events(rdir / "events.jsonl")
-    plan = plan_fault(random.Random(args.seed)) if args.fault != "none" else None
+    plan = plan_fault(random.Random(args.seed), args.ramp_scale) if args.fault != "none" else None
     notes: list = []
     record = {"run_id": run_id, "kind": args.kind, "seed": args.seed, "split": args.split,
               "created_wall": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "args": vars(args),
