@@ -1,5 +1,7 @@
 # Research synthesis: Matrix Clock Lag Prediction
 
+> **Background, 9 Dec 2026.** The approved plan is [docs/plan.md](../docs/plan.md). Where this review and the plan differ, the plan wins.
+
 *Written by Claude (Anthropic) on 2026-12-08 from a fact-checked, multi-agent research run on the proposal in this repo. "I" is Claude; "you" is the proposal's author. Sources: [sources.md](sources.md).*
 
 The research is finished. The idea holds up, but not as the proposal frames it. The ten streams produced 225 findings. A separate checker verified the 97 load-bearing ones against their sources and checked the citations of the rest. 52 needed a correction or had no support, and everything below uses the corrected versions. An independent reviewer then critiqued the whole plan. As agreed, I skipped the gap-fill round; the gaps are listed at the end.
