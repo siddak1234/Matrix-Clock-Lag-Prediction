@@ -1,0 +1,6 @@
+# Pinned to the versions already on this Mac (checked 9 Dec 2026), installed into .venv
+aiohttp==3.13.5
+numpy==2.3.3
+pandas==2.3.2
+pyarrow==24.0.0
+matplotlib==3.10.6

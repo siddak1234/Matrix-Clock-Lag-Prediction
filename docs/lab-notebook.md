@@ -40,3 +40,31 @@ One dated entry per session, oldest first: what ran, what changed, what was lear
   - a network reading for the network-delay baseline;
   - the false-alarm test.
 - **Next:** Phase 1: the netem check, the harness and one smoke run.
+
+## 2026-12-09: Phase 1 (setup)
+
+- **Ran:**
+  - the netem test and the CPU-limit test;
+  - the sustained-rate test (250 to 8,000 req/s, with a 40 s hold per step);
+  - three short test runs;
+  - two smoke runs. The second, `data/runs/20261209-223401-smoke-s1`, used the final code.
+- **Changed:**
+  - Added the harness (`harness/`), the tc image (`docker/tc/`) and the pinned Python environment (`requirements.txt`).
+  - Decisions D1 to D9 are in [phases.md](phases.md), Phase 1. The two settled by evidence:
+    - the network delay covers all of the member's traffic in both directions;
+    - `--snapshot-count` is 1,000,000.
+  - Filled the fault and baseline-reading blanks in [pass-rule.md](pass-rule.md).
+  - Added [phase-1-sources.md](phase-1-sources.md).
+- **Learned:**
+  - netem works in this Docker Desktop. The kernel's config has it built in, and each side comes out about 0.7 to 1 ms high because the kernel has no high-resolution timers.
+  - macOS sometimes wakes a sleeping process tens of ms late (worst seen: 71 ms). The load client and collector now stay busy near their send times, and send-lag p99 is about 0.3 ms at 2,000 req/s.
+  - The harness on this Mac sustains at least 4,000 writes/s. At 8,000 the client is the limit, with 4 workers and with 8, so the run rate is 2,000 req/s.
+  - The independent review found that reading the gap through the published port let the fault's own delay skew the read, which hid a slowed follower's gap. The gap is now read over each member's loopback. 41 confirmed findings were fixed before the smoke runs.
+  - In the smoke run, seed 1 slowed follower etcd1 up to 20 ms each way.
+    - All 360,000 requests succeeded. No seconds were missing and no snapshot landed mid-run.
+    - etcd1's ping rose from 0.1 to about 40 ms, and its gap and its clients' p99 both rose. The other members stayed flat.
+    - Whether the gap moves first is not judged here; Phase 2 answers that under its pre-set definitions.
+  - Fault-free gaps at 2,000 req/s reached up to 12 entries in a single run. Phase 2 measures the band.
+- **Next:**
+  - You: change the Docker Desktop settings and plug in AC power. Turn off macOS updates before Phase 3.
+  - Phase 2: write down its definitions first, then run 10 fault-free runs and 6 fault runs.

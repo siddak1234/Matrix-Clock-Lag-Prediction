@@ -20,13 +20,13 @@ A random-score baseline must fail.
 | Latency target | The fault-free 99.9th percentile, or the 99th if that proves unstable | ___ ms at the ___ percentile (Phase 2) |
 | Warning | An alert that starts after the fault begins and at least 10 s before impact | |
 | False alarm | An alert in fault-free time | |
-| Simple baselines | A threshold on client latency, and a threshold on the machine reading the fault touches | Reading: ___ |
+| Simple baselines | A threshold on client latency, and a threshold on the machine reading the fault touches | Reading: ping round-trip time to each member, once a second (Phase 1) |
 | Random-score baseline | Random scores passed through the same alert rule | |
 | Model | One small model, gradient-boosted trees | |
 
 ## Data (from the plan)
 
-- **Fault:** ___ (network delay or CPU slowdown), on one member chosen at random. It starts 30 to 60 s into the run and rises over ___ s to ___ (set in Phase 2).
+- **Fault:** network delay (netem) on all of one member's traffic, in both directions (Phase 1, D6). Severity is the one-way delay per side in whole ms. The member is chosen at random. The fault starts 30 to 60 s into the run and rises over 60 to 120 s (unless Phase 2 slows the ramp) to ___ ms (set in Phase 2).
 - **Fault runs:** 90 in total, 60 to train and validate and 30 held out.
 - **Fault-free time:** 4.5 hours, 3 of them held out.
 - **Assignment:** by run ID before the night. Schedule file ___, seed ___.

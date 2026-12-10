@@ -2,7 +2,7 @@
 
 The approved plan ([plan.md](plan.md)) as a working checklist. Phases 1 to 4 are the plan's steps 1 to 4.
 
-**Status, 9 Dec 2026:** Phase 0 done; Phase 1 next. Nothing built or measured yet.
+**Status, 9 Dec 2026:** Phases 0 and 1 done (Phase 1 except the items marked "You"); Phase 2 next.
 
 Conventions:
 
@@ -23,60 +23,45 @@ Conventions:
 - [x] Repo docs added: README, plan, this checklist, pass-rule draft, lab notebook.
 - [x] Committed and pushed to GitHub (9 Dec 2026).
 
-## Phase 1: setup (step 1, no long runs)
+## Phase 1: setup (plan step 1): done 9 Dec 2026, except the items marked "You"
 
-**Exit:** the clock gap and client latency can both be read every second, and one smoke run works end to end.
-**Stop if** neither etcd's counters nor its status call give the gap. The signal is then not available from unmodified etcd, and that is the finding.
+**Exit met:** the clock gap and client latency are read every second for all 3 members. The smoke run `data/runs/20261209-223401-smoke-s1` worked end to end: 360,000 of 360,000 requests succeeded, no seconds are missing and no snapshot landed mid-run.
+**Stop rule:** not triggered. etcd's own committed and applied gauges give the gap.
 
-**Environment**
+**Decisions**
 
-- [ ] Record the macOS, Docker Desktop and Python versions and the VM's memory and CPUs (memory defaults to 8 GB).
-- [ ] A Python environment with pinned packages. No Go, no Kubernetes tools.
-- [ ] etcd 3.6 pinned by image digest: 3 members, one container each.
-- [ ] Set `--snapshot-count` explicitly and record it. The 3.6 default is 10,000, and a 3-minute run at 100 writes/s makes about 18,000 entries, so a snapshot would land mid-run.
+| # | Decision | Outcome |
+| --- | --- | --- |
+| D1 | Docker Desktop | Kept at 4.65.0 (Engine 29.2.1, VM kernel 6.12.76); not updated |
+| D2 | etcd | v3.6.17, pinned by digest `sha256:f84fa13d…` |
+| D3 | Where the harness runs | All on the Mac, on one clock (`time.monotonic_ns`) |
+| D4 | Cluster per run | A fresh cluster every run: about 1.6 s to start and 1.2 s to tear down |
+| D5 | Requests | Writes only: `POST /v3/kv/put` through etcd's JSON gateway, 10,000 keys, 128-byte values |
+| D6 | Network delay | All of the member's traffic, both directions: netem on its `eth0` and on the host-side veth. Severity is the one-way delay per side, in whole ms. Chosen for realism before any lead was measured |
+| D7 | Run data | The git-ignored `data/` folder inside the repo. This replaces "outside the repo": it is just as private and keeps paths simple |
+| D8 | tc image | `mclp-tc:1`: Alpine 3.25 with iproute2-tc 7.3.0 |
+| D9 | Snapshot interval | `--snapshot-count 1000000`. A run writes about 400,000 entries, and run.py refuses anything below rate × (duration + 20 s) |
 
-**Netem check (about 5 minutes; decides the fault)**
+**Checklist**
 
-- [ ] Add a netem delay to one member's network inside Docker's VM, and measure the delay actually achieved.
-- [ ] If netem works, the fault is a network-delay ramp. If it fails, the fault is a CPU slowdown: step the member's limit down with `docker update --cpus`.
-- [ ] **Pin** netem's scope:
-  - Traffic: peer traffic only (port 2380), or all of the member's traffic.
-  - Direction: one direction or both. netem shapes outgoing traffic only.
-  - Why it matters (our reasoning): clients sending to the slowed member feel the delay directly. A follower whose outgoing traffic alone is delayed still receives entries on time, so its gap may barely move.
-
-**Harness**
-
-- [ ] One script per run: start the cluster, load, collect, inject, tear down. It writes run.json and the data tables.
-- [ ] **Pin** either a fresh cluster per run (no state carried over, and the database doesn't grow through the night) or one cluster for the whole night.
-- [ ] **Pin** where the client and collector run: as containers inside Docker's VM (one clock, and no port forwarding in the latency path), or on the Mac. Either way, everything is timestamped by one clock.
-- [ ] Load client:
-  - Open loop at a fixed rate, spread over the 3 members.
-  - Logs each request's intended send time, actual send time, member, latency and status.
-  - **Pin** the request mix. Only writes move the log index.
-- [ ] Measure the rate the fault-free cluster sustains.
-  - Set the load to about half of it, and at least 100 req/s.
-  - Check that the client's own send lag stays small at that rate.
-- [ ] Collector, each member every second:
-  - Read `etcd_server_proposals_committed_total` and `etcd_server_proposals_applied_total` from `/metrics`. These are named in the 3.5 metrics reference; confirm them on 3.6.
-  - Gap = the newest committed index in the cluster minus the member's applied index.
-  - Fallback if `/metrics` fails: etcd's status call. `etcdctl endpoint status` reports the raft index and the applied index; confirm it here.
-- [ ] Collector, also every second: etcd log warnings counted per member, plus CPU use and throttling (from Docker's stats API or the container's cgroup `cpu.stat`).
-- [ ] If the fault is network delay, also log a network reading. Candidates: ping time to the member, or etcd's peer round-trip metric if it updates often enough.
-  - Why: the "machine reading the fault touches" baseline needs one, and the plan's logged list has none.
-- [ ] Fault injector:
-  - Picks a random member and starts 30 to 60 s into the run.
-  - Ramps over 60 to 120 s.
-  - Logs each step's time and the member's role (leader or follower).
-- [ ] run.json fields:
-  - Run: run ID, seed, split, start and end times, failure notes.
-  - Fault: type, member and role, start time, ramp length, top severity, achieved delay or CPU limit at each step.
-  - Load: rate and request mix.
-  - Software: etcd image digest and flags, Docker and VM settings, harness commit.
-- [ ] Data tables: one row per request, one row per member per second, and events (fault steps, leader changes).
-  - **Pin** the file format.
-  - **Pin** where the data lives: outside git, since the repo is public.
-- [ ] One smoke run end to end: run.json and tables written, no missing seconds, gap and latency plotted.
-- [ ] Notebook entry: the netem result, the fault chosen, the load rate, and anything that failed.
+- [ ] **You, in Docker Desktop Settings:**
+  - turn off "Automatically update components" and Resource Saver;
+  - confirm the VM's resources: it runs with 8 CPUs and 8 GiB.
+- [ ] **You, before Phase 2:** plug in AC power. run.py refuses non-test runs on battery.
+- [ ] **You, before Phase 3:** turn off automatic macOS updates for the run nights.
+- [x] **Environment:** versions, power state and a fingerprint of the harness code are recorded in every run.json. The Python environment is pinned in `requirements.txt`.
+- [x] **Images:** the etcd v3.6.17 digest matches the verified one; the tc image is built.
+- [x] **Cluster:** 3 members on `mclp-net` (172.28.0.0/24), with client ports 23791–23793 bound to 127.0.0.1. All members are healthy with one leader about 0.5 s after start.
+- [x] **Netem test:** 10 ms per side raised ping by about 10.7–10.9 ms on either side alone and 22.2 ms with both. 25 ms on both sides raised it by 52.6 ms, with no drops. **The fault is the network-delay ramp.**
+- [x] **CPU fallback:** a 0.1 CPU limit read back exactly and throttled 70 of 70 periods, then was restored. The ramp is geometric, so the limit tightens through the whole ramp.
+- [x] **Load client:** open loop on 4 worker processes. The client keeps yielding near each send instead of sleeping, because macOS woke sleeping processes up to 71 ms late. Send-lag p99 is about 0.3 ms at 2,000 req/s.
+- [x] **Sustained rate** (rule written down before measuring): 4,000 req/s held. 8,000 was limited by the client on this Mac, so 4,000 is a lower bound. **The run rate is 2,000 req/s** (`data/checks/rate-summary.json`).
+- [x] **Collector:** every second it reads each member's gauges over that member's loopback (`127.0.0.1`), which the delay never touches. It also reads CPU use and throttling from Docker's stats API, follows the logs and pings each member.
+- [x] **Fault injector:** picks a member at random, starts 30–60 s into the run, and ramps over 60–120 s in 1 s steps, upward only. Every step is read back and retried if it fails.
+- [x] **Run script:** writes run.json, the tables and the logs, tears down on every path, and allows only one harness job at a time.
+- [x] **Code review:** three reviewers and three skeptics. They raised 46 findings and confirmed 41, all now fixed. The high one: the gap was read through the fault's own delay, which hid a slowed follower's gap.
+- [x] **Smoke run:** `data/runs/20261209-223401-smoke-s1` with its plot `run.png`. Sources for the facts above are in [phase-1-sources.md](phase-1-sources.md).
+- [x] **Notebook entry.**
 
 ## Phase 2: lead check (step 2, about 1 hour, plots only)
 
