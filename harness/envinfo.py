@@ -132,6 +132,14 @@ def process_snapshot() -> dict:
     notebook = {k: os.environ[k] for k in ("COLAB_RELEASE_TAG", "COLAB_BACKEND_VERSION", "COLAB_GPU",
                                             "KAGGLE_KERNEL_RUN_TYPE", "KAGGLE_DOCKER_IMAGE")
                 if k in os.environ}
+    # A GitHub-hosted runner names its machine image and the job in these variables.
+    runner = {k: os.environ[k] for k in ("ImageOS", "ImageVersion", "RUNNER_ENVIRONMENT",
+                                          "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")
+              if k in os.environ}
+    try:  # the range the kernel picks outgoing ports from; the harness's fixed ports may lie inside it
+        port_range = Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split()
+    except OSError:
+        port_range = None
     return {
         "linux": lx, "docker_desktop": None,
         "docker": {"engine": None, "api": None, "client": None},
@@ -142,6 +150,7 @@ def process_snapshot() -> dict:
         "backend": "process",
         "binaries": procctl.versions(),
         "host": {"cpus_online": os.cpu_count(), "cgroup_cpu_max": cpu_max, "notebook": notebook or None,
+                 "runner": runner or None, "ip_local_port_range": port_range,
                  "gpu": _out("nvidia-smi", "-L") if notebook else None},
         **software(),
     }

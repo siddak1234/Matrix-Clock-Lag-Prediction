@@ -18,10 +18,12 @@ Peer URLs use this host's own non-loopback address: Go never proxies a request
 for a loopback address. Client listeners stay on 127.0.0.1, so etcd's internal
 JSON gateway, which dials the member's own client port, is never proxied.
 """
+import errno
 import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import time
 import urllib.request
@@ -112,10 +114,54 @@ def proxy_state(timeout: float = 2.0) -> dict:
         return json.loads(r.read())
 
 
+def fixed_ports(ip: str) -> list:
+    """Every address the proxy and the members listen on."""
+    return ([("127.0.0.1", PROXY_CONTROL_PORT)]
+            + [("127.0.0.1", port[m]) for port in (HOST_PORT, FORWARD_PORT, REAL_CLIENT_PORT) for m in MEMBERS]
+            + [(ip, PEER_PORT[m]) for m in MEMBERS])
+
+
+def ports_in_use(ip: str) -> list:
+    """The fixed ports that cannot be bound right now. The test binds the way Go's
+    listeners do (SO_REUSEADDR), so a closed connection still in TIME_WAIT is not counted."""
+    busy = []
+    for addr in fixed_ports(ip):
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(addr)
+            except OSError as e:
+                if e.errno != errno.EADDRINUSE:
+                    raise
+                busy.append(addr[1])
+    return busy
+
+
+def wait_ports_free(ip: str, timeout_s: float = 10.0) -> float:
+    """Wait until every fixed port can be bound; return the seconds waited. A member or
+    proxy that cannot bind exits at once, so a start never begins on a held port."""
+    t0 = time.monotonic()
+    while True:
+        busy = ports_in_use(ip)
+        if not busy:
+            return round(time.monotonic() - t0, 3)
+        if time.monotonic() - t0 > timeout_s:
+            raise RuntimeError(f"ports still in use after {timeout_s:g} s: {busy}")
+        time.sleep(0.02)
+
+
+def _log_tail(name: str, limit: int = 600) -> str:
+    try:
+        return log_path(name).read_text(errors="replace")[-limit:].strip() or "<empty log>"
+    except OSError:
+        return "<no log>"
+
+
 def start(token: str, snapshot_count: int) -> dict:
     """Fresh proxy and cluster. The caller has already run teardown()."""
     versions()
     ip = host_ip()
+    port_wait_s = wait_ports_free(ip)
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(exist_ok=True)
     cfg_path = WORK_DIR / "delayproxy.json"
@@ -129,8 +175,11 @@ def start(token: str, snapshot_count: int) -> dict:
             proxy_state(0.5)
             break
         except OSError:
+            # The error carries the proxy's own log: teardown removes the log files.
+            if not _alive(started[PROXY]["pid"]):
+                raise RuntimeError(f"delay proxy exited at start: {_log_tail(PROXY)}") from None
             if time.monotonic() > deadline:
-                raise RuntimeError(f"delay proxy not answering; see {log_path(PROXY)}") from None
+                raise RuntimeError(f"delay proxy not answering: {_log_tail(PROXY)}") from None
             time.sleep(0.05)
     args = {}
     for m in MEMBERS:
@@ -139,7 +188,8 @@ def start(token: str, snapshot_count: int) -> dict:
         env = {**base_env, "HTTP_PROXY": f"socks5://127.0.0.1:{FORWARD_PORT[m]}"}
         started[m] = _spawn(m, args[m], env)
         PIDS.write_text(json.dumps(started))
-    return {"etcd_args": args, "host_ip": ip, "pids": {k: v["pid"] for k, v in started.items()}}
+    return {"etcd_args": args, "host_ip": ip, "pids": {k: v["pid"] for k, v in started.items()},
+            "port_wait_s": port_wait_s}
 
 
 def teardown() -> list:
@@ -157,8 +207,8 @@ def teardown() -> list:
             pass
     deadline = time.monotonic() + 10
     while live and time.monotonic() < deadline:
-        # A killed child stays as a zombie until its parent collects it; a zombie
-        # holds no ports or files, so it counts as gone.
+        # A killed child stays as a zombie until its parent collects it. It counts as
+        # gone once none of its threads is left (see _alive).
         live = {n: pid for n, pid in live.items() if _alive(pid)}
         if live:
             time.sleep(0.02)
@@ -174,13 +224,21 @@ def _alive(pid: int) -> bool:
         state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
     except OSError:
         return False
-    if state == "Z":
-        try:
-            os.waitpid(pid, os.WNOHANG)  # collect it if it is this process's child
-        except ChildProcessError:
-            pass
+    if state != "Z":
+        return True
+    # The main thread of a killed process turns into a zombie while its other threads
+    # are still exiting, and those threads keep its listening sockets open. The process
+    # is gone only when no other thread is left.
+    try:
+        if len(os.listdir(f"/proc/{pid}/task")) > 1:
+            return True
+    except OSError:
         return False
-    return True
+    try:
+        os.waitpid(pid, os.WNOHANG)  # collect it if it is this process's child
+    except ChildProcessError:
+        pass
+    return False
 
 
 def _readback(state: dict, member: str) -> dict:

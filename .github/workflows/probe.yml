@@ -6,6 +6,7 @@ name: host-probe
 on:
   push:
     branches: ["probe/**"]
+    paths-ignore: ["docs/**"]
   workflow_dispatch:
 permissions:
   contents: read
