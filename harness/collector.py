@@ -15,6 +15,19 @@ It also follows each member's log and pings each member continuously; those
 lines are stamped when they arrive. Every timestamp is time.monotonic_ns() on
 the Mac (D3); durations measured inside the VM (ping times) are kept as values.
 Raw samples are written as Parquet; run.py turns them into per-second tables.
+
+Process backend (no Docker), the same four readings by other means:
+  - gauges and counters: an HTTP GET to the member's real client port, which
+    bypasses the delay proxy as the loopback read above bypasses netem;
+  - CPU use: the member process's CPU time from /proc. There is no CPU limit, so
+    the throttling columns are empty. The host's own CPU counters, including
+    steal time, are added;
+  - log: the member's log file, followed with tail;
+  - ping: one HTTP GET /version a second through the member's front port, on a
+    kept-open connection, sent half a second before each tick (so it never
+    shares a moment with the tick's own reads). It crosses the delay twice, as a
+    ping does, and adds etcd's time to answer and this process's own handling.
+    The proxy's CPU time is read each tick as well.
 """
 import asyncio
 import json
@@ -27,7 +40,9 @@ import aiohttp
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .config import DOCKER_SOCK, MEMBER_IP, MEMBERS, PINGER, cname, tc_helper
+from . import procctl
+from .config import (BACKEND, DOCKER_SOCK, MEMBER_IP, MEMBERS, PINGER, client_url, cname,
+                     real_client_url, tc_helper)
 from .dockerctl import parse_metrics
 
 GAUGES = ("etcd_server_proposals_committed_total", "etcd_server_proposals_applied_total",
@@ -114,6 +129,73 @@ class LoopbackScraper:
         return out
 
 
+class DirectScraper:
+    """Process backend: read a member's /metrics on its real client port."""
+
+    def __init__(self, member: str, session: aiohttp.ClientSession):
+        self.url, self.session, self.proc = real_client_url(member, "/metrics"), session, None
+
+    async def start(self) -> None:
+        pass
+
+    async def scrape(self, token: str) -> dict:
+        out = {}
+        t_req = time.monotonic_ns()
+        try:
+            # Uncompressed, as the Docker backend's wget asks: compressing the reply
+            # would cost the member CPU time every second.
+            async with self.session.get(self.url, headers={"Accept-Encoding": "identity"},
+                                        timeout=aiohttp.ClientTimeout(total=0.9)) as r:
+                text = await r.text()
+            vals = parse_metrics(text, WANTED)
+            out = {SHORT[k]: v for k, v in vals.items()}
+            missing = sorted(WANTED - set(vals))
+            out["metrics_error"] = f"missing {missing}" if missing else None
+        except Exception as e:  # noqa: BLE001 - any failure is a missing sample, logged
+            out["metrics_error"] = repr(e)[:200]
+        out["metrics_req_ns"], out["metrics_arr_ns"] = t_req, time.monotonic_ns()
+        return out
+
+
+async def proc_stats(pid: int, proxy_pid: int) -> dict:
+    """Process backend: the member's CPU time, the proxy's, and the host's CPU counters."""
+    t_req = time.monotonic_ns()
+    out = {}
+    try:
+        cpu = procctl.cpu_ns(pid)
+        host = procctl.host_cpu_ticks()
+        out.update(stats_read_ns=time.monotonic_ns(), cpu_total_ns=cpu, cpu_periods=None,
+                   proxy_cpu_total_ns=procctl.cpu_ns(proxy_pid),
+                   cpu_throttled_periods=None, cpu_throttled_ns=None,
+                   host_busy_ticks=sum(v for k, v in host.items() if k not in ("idle", "iowait")),
+                   host_steal_ticks=host["steal"], host_iowait_ticks=host["iowait"],
+                   stats_error=None)
+    except Exception as e:  # noqa: BLE001
+        out["stats_error"] = repr(e)[:200]
+    out["stats_req_ns"], out["stats_arr_ns"] = t_req, time.monotonic_ns()
+    return out
+
+
+async def http_ping(session: aiohttp.ClientSession, member: str, t0: int, first: int, last: int,
+                    sink: list, ends: list) -> None:
+    """Process backend: one GET /version a second through the member's front port,
+    sent at t0 + k - 0.5 s for every tick k, and for a few seconds past the last."""
+    url = client_url(member, "/version")
+    for seq, k in enumerate(range(first, last + 4)):
+        await sleep_until(t0 + k * 1_000_000_000 - 500_000_000, spin_ns=2_000_000)
+        t = time.monotonic_ns()
+        try:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as r:
+                await r.read()
+            done = time.monotonic_ns()
+            sink.append({"t_ns": done, "member": member, "seq": seq, "rtt_ms": (done - t) / 1e6})
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - a lost probe is a missing second, counted later
+            pass
+    ends.append({"stream": "ping", "member": member, "end_ns": time.monotonic_ns()})
+
+
 async def scrape_stats(dock: aiohttp.ClientSession, m: str) -> dict:
     t_req = time.monotonic_ns()
     out = {}
@@ -182,10 +264,25 @@ async def run(cfg: dict) -> None:
     logs, pings, rows, ends = [], [], [], []
     await sleep_until(t0 + first * 1_000_000_000 - 3_000_000_000)
 
-    scrapers = {m: LoopbackScraper(m) for m in MEMBERS}
-    procs, readers = [], []
+    process = BACKEND == "process"
+    # One kept-open connection per member for each purpose, so a probe measures
+    # the path and not the cost of connecting.
+    direct = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit_per_host=1)) if process else None
+    probes = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit_per_host=1)) if process else None
+    pid = {m: procctl.member_pid(m) for m in MEMBERS} if process else {}
+    proxy_pid = procctl.member_pid(procctl.PROXY) if process else None
+    scrapers = {m: DirectScraper(m, direct) if process else LoopbackScraper(m) for m in MEMBERS}
+    procs, readers, probe_tasks = [], [], []
     for m in MEMBERS:
         await scrapers[m].start()
+        if process:
+            lp = await asyncio.create_subprocess_exec("tail", "-n", "0", "-F", str(procctl.log_path(m)),
+                                                      stdout=asyncio.subprocess.PIPE,
+                                                      stderr=asyncio.subprocess.DEVNULL)
+            procs.append(lp)
+            readers.append(asyncio.create_task(follow_logs(lp, m, logs, ends)))
+            probe_tasks.append(asyncio.create_task(http_ping(probes, m, t0, first, last, pings, ends)))
+            continue
         lp = await asyncio.create_subprocess_exec("docker", "logs", "-f", "--tail", "0", cname(m),
                                                   stdout=asyncio.subprocess.PIPE,
                                                   stderr=asyncio.subprocess.STDOUT)
@@ -198,15 +295,20 @@ async def run(cfg: dict) -> None:
                     asyncio.create_task(follow_ping(pp, m, pings, ends))]
     started_ns = time.monotonic_ns()
 
-    async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=str(DOCKER_SOCK))) as dock:
+    dock = None if process else aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=str(DOCKER_SOCK)))
+    try:
         for k in range(first, last + 1):
             t_sched = t0 + k * 1_000_000_000
             await sleep_until(t_sched)
             res = await asyncio.gather(*[scrapers[m].scrape(str(k)) for m in MEMBERS],
-                                       *[scrape_stats(dock, m) for m in MEMBERS])
+                                       *[proc_stats(pid[m], proxy_pid) if process else scrape_stats(dock, m)
+                                         for m in MEMBERS])
             for i, m in enumerate(MEMBERS):
                 rows.append({"tick": k, "member": m, "t_sched_ns": t_sched,
                              **res[i], **res[len(MEMBERS) + i]})
+    finally:
+        if dock:
+            await dock.close()
     stopped_ns = time.monotonic_ns()
 
     for s in scrapers.values():
@@ -215,7 +317,12 @@ async def run(cfg: dict) -> None:
     for p in procs:
         if p.returncode is None:
             p.kill()
-    await asyncio.wait(readers, timeout=5)
+    for t in probe_tasks:  # the probes run a few seconds past the last tick, as ping -w does
+        t.cancel()
+    await asyncio.wait(readers + probe_tasks, timeout=5)
+    for sess in (direct, probes):
+        if sess:
+            await sess.close()
 
     out = Path(cfg["run_dir"])
     pq.write_table(_table(rows, {}), out / "collector_raw.parquet")

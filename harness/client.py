@@ -37,17 +37,20 @@ STATUS_UNSENT, STATUS_TIMEOUT, STATUS_CONN_ERROR = -2, -1, -3
 SPIN_NS = 50_000_000
 
 
-async def wait_until(t_ns: int) -> None:
+async def wait_until(t_ns: int, spin_ns: int = SPIN_NS) -> None:
     while True:
         wait = t_ns - time.monotonic_ns()
         if wait <= 0:
             return
-        await asyncio.sleep((wait - SPIN_NS) / 1e9 if wait > SPIN_NS else 0)
+        await asyncio.sleep((wait - spin_ns) / 1e9 if wait > spin_ns else 0)
 
 
 async def run(cfg: dict, worker: int) -> None:
     rate, duration, t0 = cfg["rate"], cfg["duration_s"], cfg["t0_ns"]
     nworkers = cfg["workers"]
+    # The spin window is a run setting: 50 ms suits the Mac (above); a host with few
+    # CPUs and punctual wake-ups can use a shorter one and leave the CPU to etcd.
+    spin_ns = int(cfg.get("spin_ms", SPIN_NS / 1e6) * 1e6)
     n_total = int(round(rate * duration))
     idx = np.arange(worker, n_total, nworkers, dtype=np.int64)
     intended = t0 + np.round(idx * 1e9 / rate).astype(np.int64)
@@ -81,7 +84,7 @@ async def run(cfg: dict, worker: int) -> None:
             done[j] = time.monotonic_ns()
 
         for j in range(n):
-            await wait_until(int(intended[j]))
+            await wait_until(int(intended[j]), spin_ns)
             task = asyncio.ensure_future(one(j))
             inflight.add(task)
             task.add_done_callback(inflight.discard)

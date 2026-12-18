@@ -35,9 +35,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import cluster, envinfo, faults
+from . import cluster, envinfo, faults, procctl
 from .collector import LOG_CLASSES
-from .config import DATA_DIR, ETCD_DEFAULTS, ETCD_IMAGE, MEMBERS, cname
+from .config import (BACKEND, DATA_DIR, ETCD_DEFAULTS, ETCD_IMAGE, FORWARD_PORT, HOST_PORT, MEMBERS,
+                     ON_MAC, PEER_PORT, REAL_CLIENT_PORT, cname)
 from .dockerctl import docker
 
 NS = 1_000_000_000
@@ -91,6 +92,9 @@ def severity(args, frac: float):
 
 
 def readback_matches(fault: str, value, rb: dict) -> bool:
+    if fault == "netem" and BACKEND == "process":
+        px = rb["proxy"]  # the faulted member at the value, every other member at zero
+        return px["delay_ms"] == value and not any(px["other_members_ms"].values())
     if fault == "netem":
         return all(rb[side]["delay"] == f"{value}ms" for side in ("member_side", "host_side"))
     return rb["readback_nanocpus"] == round(value * 1e9)
@@ -138,7 +142,7 @@ def inject(args, cfg, plan: dict, veth: str | None, ev: Events) -> dict:
 
 
 def clear_fault(args, plan: dict, veth: str | None, baseline_cpus: float, ev: Events) -> None:
-    if args.fault == "netem" and veth:
+    if args.fault == "netem" and (veth or BACKEND == "process"):
         try:
             ev("fault_final_stats", readback=faults.show(plan["member"], veth))
         except Exception as e:  # noqa: BLE001
@@ -148,8 +152,26 @@ def clear_fault(args, plan: dict, veth: str | None, baseline_cpus: float, ev: Ev
         ev("fault_cleared", readback=faults.set_cpus(plan["member"], baseline_cpus))
 
 
+def proxy_snapshot(ev: Events, when: str) -> None:
+    """Process backend: record the delay proxy's own counters (they count from the
+    proxy's start, so the difference between two records covers the time between)."""
+    if BACKEND != "process":
+        return
+    try:
+        ev("proxy_state", when=when, state=procctl.proxy_state())
+    except Exception as e:  # noqa: BLE001 - a record only; the run's checks do not depend on it
+        ev("proxy_state_failed", when=when, error=repr(e)[:300])
+
+
 def save_logs(rdir: Path, notes: list) -> None:
     (rdir / "logs").mkdir(exist_ok=True)
+    if BACKEND == "process":  # the members and the proxy wrote their logs to files
+        for name in (*MEMBERS, procctl.PROXY):
+            try:
+                (rdir / "logs" / f"{name}.log").write_bytes(procctl.log_path(name).read_bytes())
+            except OSError as e:
+                notes.append(f"log of {name} not saved: {e!r}")
+        return
     for m in MEMBERS:
         try:
             r = docker("logs", "--timestamps", cname(m), check=False, timeout=60)
@@ -221,6 +243,17 @@ def finalize(rdir: Path, cfg: dict, notes: list) -> dict:
         raw["cpu_cores"] = g["cpu_total_ns"].diff() / d_read
         raw["throttle_frac"] = (g["cpu_throttled_periods"].diff() / d_per).where(d_per > 0)
         raw["throttled_ms"] = g["cpu_throttled_ns"].diff() / 1e6
+    elif "stats_read_ns" in raw:  # process backend: CPU time from /proc, no CPU limit
+        g = raw.groupby("member")
+        d_read = g["stats_read_ns"].diff().astype("float64")
+        raw["cpu_cores"] = g["cpu_total_ns"].diff() / d_read
+        raw["throttle_frac"], raw["throttled_ms"] = np.nan, np.nan
+        # Host counters are in clock ticks (100 a second): CPUs busy, and CPUs' worth
+        # of time the host gave to other machines, over the second before each tick.
+        tick_s = d_read / NS * os.sysconf("SC_CLK_TCK")
+        raw["host_busy_cpus"] = g["host_busy_ticks"].diff() / tick_s
+        raw["host_steal_cpus"] = g["host_steal_ticks"].diff() / tick_s
+        raw["proxy_cpu_cores"] = g["proxy_cpu_total_ns"].diff() / d_read
 
     followers = json.loads((rdir / "followers.json").read_text())
     early_end = {(e["stream"], e["member"]): e["end_ns"] for e in followers["ends"]
@@ -283,7 +316,8 @@ def finalize(rdir: Path, cfg: dict, notes: list) -> dict:
     if st and fin:  # the Mac's monotonic clock stops while asleep; wall time does not
         sleep_gap_s = round((fin["wall"] - st["wall"]) - (fin["t_ns"] - st["t_ns"]) / NS, 3)
         if abs(sleep_gap_s) > 1:
-            notes.append(f"wall and monotonic clocks disagree by {sleep_gap_s} s: the Mac may have slept")
+            why = "the Mac may have slept" if ON_MAC else "the host was paused or its wall clock was stepped"
+            notes.append(f"wall and monotonic clocks disagree by {sleep_gap_s} s: {why}")
     scheduled = int(round(cfg["rate"] * cfg["duration_s"]))
     q = lambda s, p: float(s.quantile(p))  # noqa: E731
     lat_ok = req.loc[ok, "latency_ms"]
@@ -321,10 +355,14 @@ def main() -> None:
     ap.add_argument("--value-bytes", type=int, default=128)
     ap.add_argument("--timeout", type=float, default=10.0, help="per-request timeout, s")
     ap.add_argument("--allow-battery", action="store_true", help="allow non-test runs on battery")
+    ap.add_argument("--spin-ms", type=float, default=50.0,
+                    help="how long before each send the client stops sleeping and keeps yielding")
     ap.add_argument("--run-id", default=None)
     args = ap.parse_args()
     if args.fault == "netem" and args.top < 1:
         ap.error("--top must be at least 1 ms for netem")
+    if args.fault == "cpu" and BACKEND == "process":
+        ap.error("the CPU-limit fault needs the Docker backend")
     if args.snapshot_count <= args.rate * (args.duration + 20):
         ap.error("--snapshot-count must exceed rate x (duration + 20 s): D9 allows no snapshot in a run")
     if args.fault != "none" and args.duration < 60 + 120 * args.ramp_scale:
@@ -332,7 +370,8 @@ def main() -> None:
 
     lock = acquire_lock()  # noqa: F841 - held for the process lifetime
     signal.signal(signal.SIGTERM, signal.default_int_handler)  # SIGTERM runs the cleanup below
-    caff = subprocess.Popen(["caffeinate", "-i", "-s", "-w", str(os.getpid())])
+    # Keep the Mac awake for the run; a Linux server does not sleep.
+    caff = subprocess.Popen(["caffeinate", "-i", "-s", "-w", str(os.getpid())]) if ON_MAC else None
     run_id = args.run_id or f"{time.strftime('%Y%m%d-%H%M%S')}-{args.kind}-s{args.seed}"
     rdir = DATA_DIR / "runs" / run_id
     rdir.mkdir(parents=True, exist_ok=False)
@@ -346,12 +385,13 @@ def main() -> None:
     baseline_cpus = 8.0
     try:
         record["environment"] = envinfo.snapshot()
-        pw = record["environment"]["mac"]["power"]
-        if pw["source"] != "AC" or pw["low_power_mode"]:
-            if args.kind in ("test", "smoke") or args.allow_battery:
-                notes.append(f"power: {pw['source']}, low power mode {pw['low_power_mode']}")
-            else:
-                raise SystemExit(f"{args.kind} runs need AC power and Low Power Mode off ({pw})")
+        if ON_MAC:  # power rules apply to the laptop only
+            pw = record["environment"]["mac"]["power"]
+            if pw["source"] != "AC" or pw["low_power_mode"]:
+                if args.kind in ("test", "smoke") or args.allow_battery:
+                    notes.append(f"power: {pw['source']}, low power mode {pw['low_power_mode']}")
+                else:
+                    raise SystemExit(f"{args.kind} runs need AC power and Low Power Mode off ({pw})")
         baseline_cpus = float(record["environment"]["vm"]["ncpu"])
         if args.fault == "cpu":
             args.cpu_start = args.cpu_start or baseline_cpus
@@ -368,17 +408,30 @@ def main() -> None:
         cfg = {"run_dir": str(rdir), "t0_ns": time.monotonic_ns() + (pre_s + 5) * NS,
                "duration_s": args.duration, "pre_s": pre_s, "post_s": 5, "rate": args.rate,
                "workers": args.workers, "keyspace": args.keyspace, "value_bytes": args.value_bytes,
-               "request_timeout_s": args.timeout}
+               "request_timeout_s": args.timeout, "spin_ms": args.spin_ms}
         (rdir / "config.json").write_text(json.dumps(cfg, indent=1))
         record.update(
             config=cfg,
             load={"rate": args.rate, "workers": args.workers, "mix": "writes only (D5)",
                   "request": "POST /v3/kv/put via the JSON gateway", "keyspace": args.keyspace,
                   "value_bytes": args.value_bytes, "spread": "request i -> member i mod 3",
-                  "timeout_s": args.timeout, "client_location": "Mac (D3)"},
-            cluster={"image": ETCD_IMAGE, "members": list(MEMBERS), "snapshot_count": args.snapshot_count,
+                  "timeout_s": args.timeout,
+                  "client_location": "Mac (D3)" if ON_MAC else "the Linux host that runs the cluster (D3)"},
+            cluster={"backend": BACKEND,
+                     "image": ETCD_IMAGE if BACKEND == "docker" else None,
+                     "binaries": procctl.versions() if BACKEND == "process" else None,
+                     "peer_links": "plain HTTP" if BACKEND == "docker" else "plain HTTP, through the delay proxy",
+                     **({"ports": {"client_front": HOST_PORT, "client_real": REAL_CLIENT_PORT,
+                                   "peer": PEER_PORT, "proxy_forward": FORWARD_PORT},
+                         "member_proxy_setting": "HTTP_PROXY=socks5://127.0.0.1:<the member's forward port>",
+                         "ping_method": "HTTP GET /version through the front port, 0.5 s before each tick"}
+                        if BACKEND == "process" else {}),
+                     "members": list(MEMBERS), "snapshot_count": args.snapshot_count,
                      "defaults_kept": ETCD_DEFAULTS, **cinfo},
             fault={"type": args.fault, "plan": plan, "top": args.top, "cpu_start": args.cpu_start,
+                   "mechanism": (None if args.fault != "netem" else
+                                 "netem on both ends of the member's link" if BACKEND == "docker"
+                                 else "delay proxy (proxy/delayproxy.go)"),
                    "scope": "all traffic, both directions (D6)" if args.fault == "netem" else None,
                    "host_veth": veth, "steps": "events.jsonl (kind=fault_step)"})
         py = sys.executable
@@ -386,6 +439,7 @@ def main() -> None:
         procs += [subprocess.Popen([py, "-m", "harness.client", str(rdir / "config.json"), str(k)])
                   for k in range(args.workers)]
         ev("load_started", t0_ns=cfg["t0_ns"])
+        proxy_snapshot(ev, "load_started")
         if args.fault != "none":
             fault_applied = True
             record["fault"]["applied"] = inject(args, cfg, plan, veth, ev)
@@ -394,6 +448,7 @@ def main() -> None:
             if p.returncode != 0:
                 notes.append(f"{' '.join(map(str, p.args[2:]))} exited {p.returncode}")
         ev("load_finished")
+        proxy_snapshot(ev, "load_finished")
         if fault_applied:
             try:
                 clear_fault(args, plan, veth, baseline_cpus, ev)
@@ -417,6 +472,11 @@ def main() -> None:
                     p.wait(timeout=15)
                 except subprocess.TimeoutExpired:
                     p.kill()
+            if BACKEND == "process" and "checks" not in record and procctl.LOG_DIR.exists():
+                try:  # a failed run: teardown below removes the live logs, so keep them
+                    save_logs(rdir, notes)
+                except Exception:  # noqa: BLE001
+                    notes.append("logs not saved: " + traceback.format_exc())
             t = time.monotonic()
             try:
                 cluster.teardown()
@@ -426,7 +486,8 @@ def main() -> None:
         finally:
             record["finished_wall"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
             (rdir / "run.json").write_text(json.dumps(record, indent=1, default=str))
-            caff.terminate()
+            if caff:
+                caff.terminate()
             print(rdir)
 
 

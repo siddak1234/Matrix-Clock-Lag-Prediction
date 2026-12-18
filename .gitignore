@@ -4,3 +4,6 @@ data/
 __pycache__/
 data
 .venv
+.bin/
+colab/*.ipynb
+colab/cli/

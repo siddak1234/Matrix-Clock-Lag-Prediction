@@ -3,9 +3,14 @@
   python -m harness.checks cpu    # 4.6: docker update --cpus on a running member
   python -m harness.checks rate   # 5.2-5.3: sustained write rate and client send lag
 
+The rate check takes options, for a host unlike the Mac (all optional):
+  python -m harness.checks rate --workers 1 --spin-ms 2 --steps 50,100,250,500 --tag small
+
 Results are printed and saved under data/checks/.
 """
+import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -14,14 +19,21 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import cluster, faults
-from .config import DATA_DIR, cname
+from . import cluster, faults, procctl
+from .config import BACKEND, DATA_DIR, cname
 from .dockerctl import docker, docker_api_get
 
 NS = 1_000_000_000
 
 
-def _client_load(tag: str, rate: float, duration: float, workers: int, start_in: float = 3.0):
+def _ncpu() -> float:
+    if BACKEND == "process":
+        return procctl.usable_cpus()
+    return float(json.loads(docker("info", "--format", "{{json .NCPU}}").stdout))
+
+
+def _client_load(tag: str, rate: float, duration: float, workers: int, start_in: float = 3.0,
+                 spin_ms: float = 50.0):
     """Start client workers on a fresh run dir; returns (procs, cfg)."""
     rdir = DATA_DIR / "checks" / tag
     rdir.mkdir(parents=True, exist_ok=True)
@@ -29,7 +41,7 @@ def _client_load(tag: str, rate: float, duration: float, workers: int, start_in:
         old.unlink()
     cfg = {"run_dir": str(rdir), "t0_ns": time.monotonic_ns() + int(start_in * NS),
            "duration_s": duration, "rate": rate, "workers": workers, "keyspace": 10000,
-           "value_bytes": 128, "request_timeout_s": 10.0}
+           "value_bytes": 128, "request_timeout_s": 10.0, "spin_ms": spin_ms}
     (rdir / "config.json").write_text(json.dumps(cfg))
     procs = [subprocess.Popen([sys.executable, "-m", "harness.client", str(rdir / "config.json"), str(k)])
              for k in range(workers)]
@@ -55,7 +67,9 @@ def _cpu_sample(member: str) -> dict:
 def check_cpu() -> dict:
     """Lower one member's CPU limit on a running cluster under load, read it back,
     watch throttling, then restore the baseline."""
-    baseline = float(json.loads(docker("info", "--format", "{{json .NCPU}}").stdout))
+    if BACKEND == "process":
+        sys.exit("the CPU-limit check needs the Docker backend")
+    baseline = _ncpu()
     cluster.start(token=f"mclp-cpucheck-{int(time.time())}", snapshot_count=100000,
                   baseline_cpus=baseline, helpers=False)
     member = "etcd1"
@@ -113,13 +127,12 @@ STEPS = (250, 500, 1000, 2000, 4000, 8000)
 HOLD_S = 40
 
 
-def rate_step(rate: float, workers: int) -> dict:
-    cluster.start(token=f"mclp-rate-{int(rate)}-{int(time.time())}", snapshot_count=1_000_000,
-                  baseline_cpus=float(json.loads(docker("info", "--format", "{{json .NCPU}}").stdout)),
-                  helpers=False)
-    tag = f"rate-{int(rate)}"
+def rate_step(rate: float, workers: int, spin_ms: float = 50.0, tag: str = "") -> dict:
+    tag = f"rate-{tag + '-' if tag else ''}{int(rate)}"
     try:
-        procs, cfg, rdir = _client_load(tag, rate=rate, duration=HOLD_S, workers=workers)
+        cluster.start(token=f"mclp-rate-{int(rate)}-{int(time.time())}", snapshot_count=1_000_000,
+                      baseline_cpus=_ncpu(), helpers=False)
+        procs, cfg, rdir = _client_load(tag, rate=rate, duration=HOLD_S, workers=workers, spin_ms=spin_ms)
         codes = [p.wait(timeout=HOLD_S + 60) for p in procs]
         req = _requests(rdir, cfg["t0_ns"])
     finally:
@@ -131,22 +144,23 @@ def rate_step(rate: float, workers: int) -> dict:
     lag99 = float(req["send_lag_ms"].quantile(.99))
     done = req[req.status == 200]
     achieved = len(done) / HOLD_S
-    res = {"rate": rate, "workers": workers, "all_ok": ok,
+    res = {"rate": rate, "workers": workers, "spin_ms": spin_ms, "all_ok": ok,
            "status_counts": {str(k): int(v) for k, v in req.status.value_counts().items()},
            "achieved_per_s": round(achieved, 1),
            "median_ms_10_20s": round(early, 2), "median_ms_last10s": round(late, 2),
            "p99_ms": round(float(req["latency_ms"].quantile(.99)), 2),
            "send_lag_p99_ms": round(lag99, 3),
+           "send_lag_max_ms": round(float(req["send_lag_ms"].max()), 3),
            "holds": ok and late <= 2 * early and lag99 <= 1.0,
            "client_limited": lag99 > 1.0}
     (rdir / "result.json").write_text(json.dumps(res, indent=1))
     return res
 
 
-def check_rate(workers: int = 4) -> dict:
+def check_rate(workers: int = 4, spin_ms: float = 50.0, steps: tuple = STEPS, tag: str = "") -> dict:
     results = []
-    for r in STEPS:
-        res = rate_step(r, workers)
+    for r in steps:
+        res = rate_step(r, workers, spin_ms, tag)
         results.append(res)
         print(json.dumps(res), flush=True)
         if not res["holds"]:
@@ -154,27 +168,37 @@ def check_rate(workers: int = 4) -> dict:
     passing = [x for x in results if x["holds"]]
     if passing and not results[-1]["holds"] and not results[-1]["client_limited"]:
         mid = (passing[-1]["rate"] + results[-1]["rate"]) / 2
-        res = rate_step(mid, workers)
+        res = rate_step(mid, workers, spin_ms, tag)
         results.append(res)
         print(json.dumps(res), flush=True)
         if res["holds"]:
             passing.append(res)
     sustained = max((x["rate"] for x in passing), default=None)
     run_rate = None
-    if sustained:
+    if sustained and BACKEND == "docker":  # half the sustained rate (the Phase 1 rule)
         run_rate = max(100, int(sustained / 2 // 50 * 50))
+    elif sustained:  # the same rule in finer steps, for hosts that sustain far less
+        run_rate = max(25, int(sustained / 2 // 25 * 25))
     out = {"criterion": "see STEPS/holds in harness/checks.py", "hold_s": HOLD_S,
+           "workers": workers, "spin_ms": spin_ms, "backend": BACKEND,
            "steps": results, "sustained_rate": sustained, "run_rate": run_rate,
            # True when the first failing step was limited by the client, not etcd.
            "sustained_is_lower_bound": bool(results and (results[-1]["holds"] or results[-1]["client_limited"]))}
     (DATA_DIR / "checks").mkdir(parents=True, exist_ok=True)
-    (DATA_DIR / "checks" / "rate-probe.json").write_text(json.dumps(out, indent=1))
+    (DATA_DIR / "checks" / f"rate-probe{'-' + tag if tag else ''}.json").write_text(json.dumps(out, indent=1))
     return out
 
 
 if __name__ == "__main__":
     from .run import acquire_lock
     _lock = acquire_lock()
-    what = sys.argv[1]
-    result = check_cpu() if what == "cpu" else check_rate() if what == "rate" else None
+    ap = argparse.ArgumentParser()
+    ap.add_argument("what", choices=("cpu", "rate"))
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--spin-ms", type=float, default=50.0)
+    ap.add_argument("--steps", default=",".join(map(str, STEPS)))
+    ap.add_argument("--tag", default="")
+    a = ap.parse_args()
+    result = (check_cpu() if a.what == "cpu" else
+              check_rate(a.workers, a.spin_ms, tuple(int(x) for x in a.steps.split(",")), a.tag))
     print(json.dumps(result, indent=1))

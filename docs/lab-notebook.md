@@ -112,3 +112,57 @@ One dated entry per session, oldest first: what ran, what changed, what was lear
   - the author changes the settings, and the runner checks them;
   - rerun the rate check with Kubernetes off;
   - batch A, baseline, commit 2, batch B and the decision.
+
+## 2026-12-10: Phase 2 batch A stopped, then redone (deviation)
+
+- **Ran:**
+  - The rate re-check with Kubernetes off, on a quieter host (`data/checks/rate-probe-k8s-off-2.json`). Every rate from 250 to 4,000 req/s held, with send-lag p99 at most 0.38 ms. 8,000 was limited by the client (send-lag p99 1.56 ms). The run rate stays 2,000 req/s.
+  - Batch A, 01:47–03:19. A01–A03 were valid. A04 was invalid twice on client stalls: one 93 ms stall and a shorter one in the first run, and one 50 ms stall in the rerun. Each stall sent 100 or more requests over 10 ms late within 10 s. Two invalid runs in one slot stop the batch (P13), and the runner stopped at 03:19.
+- **Deviation** (approved by the author, 10 Dec 2026):
+  - The pins stop a batch but give no step to continue one.
+  - The stopped batch moved to `data/archive/2026-12-10-phase2-batchA-stopped/`: its 5 runs, its log and the phase reference. It is kept and never analysed. Only send times were read from it, for the P13 check; no gap, latency or lead values.
+  - Batch A was rerun from the start under a fresh reference. Code, schedule and run labels are unchanged. This is the remedy the Phase 2 prerequisites approve for a macOS update mid-phase.
+  - The rerun started at 11:08, with the author working on the Mac. It stopped at 11:31 by P13: A01–A02 were valid, and A03 was invalid twice (client stalls of 120 ms and 106 ms).
+- **Learned:**
+  - **Likely cause: Apple Intelligence running overnight.** At both stall moments, its model services (`modelcatalogd`, `TGOnDeviceInferenceProviderService`) wrote 18,000–28,000 log lines in 35 s, and the kernel log showed Neural Engine models loading. In matching 35 s windows of clean runs A01 and A02 they wrote none. Photos analysis (`mediaanalysisd`, about 340% CPU) and Spotlight were busy during the clean runs too. This is a correlation over four windows, not proof.
+  - The Mac was never quiet overnight. Before each of the 5 runs the runner waited its full 15 minutes, with load at 2.3–7.9. By 11:04 the model services were silent (4 log lines in 2 minutes).
+  - **Correction to the entry above:** macOS automatic install stays on, by the author's later decision on 10 Dec. The rule is in [phases.md](phases.md) (Phase 2 prerequisites).
+  - **Risk for Phase 3:** its run is planned overnight, when this work ran. Before the night, check whether it recurs. Whether Apple Intelligence is turned off is the author's decision; it stays on for now.
+  - **Daytime use stalls the client too.**
+    - Today's stalls hit all 4 client workers at once: the whole Mac paused, not one process. Both A03 runs started on a quiet Mac (load under 3).
+    - 7 stall moments were matched to the system log, 2 from last night and 5 from today:
+      - 3 coincided with Apple Intelligence model work (today's at 11:22:58, with push-notification activity);
+      - 4 coincided with apps launching while the author worked. For example, `syspolicyd` was checking Comet's new helper processes at 11:28:09.
+    - Free memory was 135 MB, with 4.2 GB of swap in use.
+    - A 120 ms stall delayed about 290 requests in one second. The impact line is 288 over-target requests in a 10 s window, so one stall can fake an impact. P13 rejected these runs as designed.
+  - Heavy Apple Intelligence model work appeared on 1 of the last 3 nights, sampled for one minute each hour from 00:20 to 06:20. On 10 Dec it logged 65,000–88,000 lines per minute at 03:20 and 05:20; on 8 and 9 Dec, at most 3,288.
+- **Next:** pending the author's decision: a second redo of batch A, run only while the Mac is idle.
+
+## 2026-12-16: Docker-free backend and a host probe; free Colab is too small (deviation, not yet in force)
+
+- **Decided by the author:**
+  - 11–12 Dec: runs move off the Mac, at no cost. Oracle's free tier was rejected.
+  - 15 Dec: redesign the test bed so it needs no Docker and fits free hosted machines.
+- **Built** (15 Dec; `MCLP_BACKEND=process`, Linux only):
+  - etcd v3.6.17 runs as three plain processes from the official release archive, pinned by sha256.
+  - The delay comes from `proxy/delayproxy.go`, a user-space proxy that needs no admin rights. It delays all of one member's traffic in both directions; severity keeps its meaning (one-way delay per side, whole ms). Peer traffic reaches it through each member's `HTTP_PROXY=socks5://…` setting, and client traffic through the member's front port.
+  - The collector reads each member's gauges on its real client port, which the delay never touches. CPU use comes from `/proc`, with no throttling columns. The "ping" is an HTTP `GET /version` through the delayed path, not ICMP.
+  - `harness/probe.py` measures a new host: timers, disk sync, delay calibration, three rate ladders under the Phase 1 rule, and one fault-free and one fault test run. Its summary shows health and timing only.
+  - A four-angle code review ran before any hosted run, and its confirmed findings were fixed.
+- **Deviation** (not yet approved for runs that count):
+  - The process backend departs from D1 (Docker), D3 (the Mac as host), D6 (netem) and D8 (the tc image), and from the collector's ping and CPU readings. The CPU-limit fault is not available in it.
+  - The pins in [phases.md](phases.md) are unchanged in this commit. Every change to them goes to the author for approval before any Phase 2 run on a new host.
+  - The Docker backend behaves as before.
+- **Ran:**
+  - 15 Dec, dry run in an unprivileged 2-CPU Ubuntu container on the Mac: 2,000 req/s held with 1 client worker, both test runs were valid, and a 20 ms setting raised the delayed member's round trip from 0.5 to 41.4 ms.
+  - 16 Dec, the probe on a free Google Colab CPU machine, driven from the Mac with Google's Colab CLI (`colab/make_cli.py`). Results: `data/platform-2026-12-16/colab-probe/`.
+    - Machine: 2 CPUs that are one physical core (Xeon 2.2 GHz), 12.7 GiB, Ubuntu 24.04. Disk sync took 4.4 ms at the median. A 1 ms sleep overshot by 0.1 ms at the median, and no CPU time was stolen.
+    - Delay calibration: settings of 1, 5, 10 and 20 ms added 2.4, 10.6, 20.7 and 40.7 ms to the round trip (expected 2, 10, 20, 40).
+    - Rate ladders: the best setting held 50 req/s, so the run rate is 25. At 100 req/s every request succeeded, but send-lag p99 was 1.9–2.3 ms against the 1 ms limit.
+    - Both 180 s test runs at 25 req/s were invalid on send-lag p99 (1.28 and 1.57 ms). All 4,500 requests succeeded in each, and all fault steps applied.
+    - Three single steps outside the probe's rule (1 worker, 50 ms spin): at 250 req/s send-lag p99 was 77 ms; at 500 req/s latency p99 was 1.25 s; at 1,000 req/s 32% of requests succeeded.
+- **Learned:**
+  - The delay proxy works on a hosted machine without admin rights, and the pinned etcd archive hash matched there.
+  - A free Colab CPU machine cannot carry the experiment. The client, three members, the proxy and the collector share one core. Its run rate of 25 req/s is below the plan's minimum of 100, and at that rate a 20 ms delay holds back about one entry.
+  - The archive in `colab/make_notebook.py` carried a timestamp, so its fingerprint changed on every build. It is now byte-reproducible.
+- **Next:** run the same probe on a GitHub-hosted runner with 4 CPUs (`.github/workflows/probe.yml`, on a push to a `probe/…` branch). Then bring the host, the request rate and each changed pin to the author.

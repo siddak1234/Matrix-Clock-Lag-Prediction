@@ -11,15 +11,20 @@ def docker(*args: str, check: bool = True, timeout: float = 120) -> subprocess.C
     return r
 
 
+# Every request here goes to this machine itself, so proxy settings in the
+# environment (a hosted notebook may set them) are never used.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_get(url: str, timeout: float = 2.0) -> str:
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+    with _OPENER.open(url, timeout=timeout) as resp:
         return resp.read().decode()
 
 
 def http_post_json(url: str, body: dict, timeout: float = 5.0) -> dict:
     req = urllib.request.Request(url, data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _OPENER.open(req, timeout=timeout) as resp:
         text = resp.read().decode()
     return json.loads(text) if text else {}
 

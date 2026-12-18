@@ -4,7 +4,7 @@ Usage: .venv/bin/python -m harness.batch <schedule.json> <batch>   e.g. harness/
 
 Before the batch it refuses to start unless the environment matches the pins.
 The first real batch of a phase stores a reference (data-producing code hashes,
-the commit, the macOS build and Docker versions) in data/<schedule>/reference.json;
+the commit, the host build and Docker versions) in data/<schedule>/reference.json;
 every later batch and run must match it. After each run it judges the run on
 harness and environment health only (never on gap, latency or lead values),
 reruns an invalid run once with the same seed, and prints one verdict line.
@@ -22,37 +22,68 @@ import time
 from pathlib import Path
 
 from . import envinfo
-from .config import DATA_DIR, REPO
+from .config import BACKEND, DATA_DIR, ON_MAC, REPO
 
 # Files whose code produces run data. Their hashes must not change within a phase.
+# Each backend lists only what it runs: the tc image for Docker, the process
+# control module and the delay proxy for the process backend.
 DATA_FILES = ["harness/run.py", "harness/client.py", "harness/collector.py", "harness/cluster.py",
               "harness/faults.py", "harness/config.py", "harness/dockerctl.py", "harness/envinfo.py",
-              "docker/tc/Dockerfile", "requirements.txt"]
-# Environment pinned in Phase 1 (D1) and by the approved Phase 2 prerequisites.
-PINNED = {"docker_desktop": "4.65.0", "engine": "29.2.1", "ncpu": 8, "mem_total_bytes": 8217341952}
+              *(["harness/procctl.py", "proxy/delayproxy.go"] if BACKEND == "process"
+                else ["docker/tc/Dockerfile"]),
+              "requirements.txt"]
+# Environment pins. Mac: Phase 1 (D1) and the approved Phase 2 prerequisites.
+# Linux host: Docker Engine on the host and no Docker Desktop; ncpu and
+# mem_total_bytes are what 'docker info' reports there, and stay None (so real
+# batches refuse to start) until they are set from that host's Phase 1 checks.
+# Process backend: no Docker at all. Only the CPU count is pinned (memory differs by
+# a few MB between otherwise equal hosted machines); the kernel, the CPU model and
+# both binaries are held by the phase reference instead (host_build).
+PINS = {"mac": {"docker_desktop": "4.65.0", "engine": "29.2.1", "ncpu": 8, "mem_total_bytes": 8217341952},
+        "linux": {"docker_desktop": None, "engine": "29.2.1", "ncpu": None, "mem_total_bytes": None},
+        "process": {"docker_desktop": None, "engine": None, "ncpu": None, "mem_total_bytes": None}}
+PINNED = PINS["process" if BACKEND == "process" else "mac" if ON_MAC else "linux"]
 MAX_SEND_LAG_MS = 100.0    # a client stall this long could fake impact (P13, pinned before any Phase 2 run)
 LATE_SEND_MS, LATE_PER_WINDOW = 10.0, 100  # P13: >=100 sends over 10 ms late in any 10 s window = client stall
 MAX_ATTEMPTS_PER_SLOT = 2  # first run plus one rerun (P13)
 MAX_INVALID_PER_BATCH = 3  # P13
 
 
-def mac_build(env: dict) -> str | None:
+def host_build(env: dict) -> str | None:
+    """What must not change within a phase: the macOS build, or on Linux the kernel
+    release with the containerd and runc versions (on the Mac the Docker Desktop
+    version fixes the VM kernel and both runtimes)."""
+    if env.get("backend") == "process":
+        lx, b = env["linux"], env["binaries"]
+        return (f"{lx['kernel']} | {lx['chip']} | {env['vm']['ncpu']} CPUs"
+                f" | etcd {b['etcd']['binary_sha256'][:16]} | delayproxy {b['delayproxy']['binary_sha256'][:16]}")
+    if "mac" not in env:
+        lx = env["linux"]
+        return f"{lx['kernel']} containerd {lx['containerd']} runc {lx['runc']}"
     m = re.search(r"BuildVersion:\s*(\S+)", env["mac"]["sw_vers"])
     return m.group(1) if m else None
 
 
 def environment_problems(env: dict) -> list:
     p = []
-    pw = env["mac"]["power"]
-    if pw["source"] != "AC":
-        p.append(f"power is {pw['source']}")
-    if pw["low_power_mode"] != 0:
-        p.append("Low Power Mode is on")
+    if "mac" in env:  # power rules apply to the laptop only
+        pw = env["mac"]["power"]
+        if pw["source"] != "AC":
+            p.append(f"power is {pw['source']}")
+        if pw["low_power_mode"] != 0:
+            p.append("Low Power Mode is on")
     if env["docker_desktop"] != PINNED["docker_desktop"]:
         p.append(f"Docker Desktop {env['docker_desktop']}")
     if env["docker"]["engine"] != PINNED["engine"]:
         p.append(f"Engine {env['docker']['engine']}")
-    if env["vm"]["ncpu"] != PINNED["ncpu"] or env["vm"]["mem_total_bytes"] != PINNED["mem_total_bytes"]:
+    if env.get("backend") == "process":
+        if PINNED["ncpu"] is None:
+            p.append("this host's size is not pinned yet (harness/batch.py PINS)")
+        elif env["vm"]["ncpu"] != PINNED["ncpu"]:
+            p.append(f"host has {env['vm']['ncpu']} CPUs")
+    elif PINNED["ncpu"] is None or PINNED["mem_total_bytes"] is None:
+        p.append("this host's size is not pinned yet (harness/batch.py PINS)")
+    elif env["vm"]["ncpu"] != PINNED["ncpu"] or env["vm"]["mem_total_bytes"] != PINNED["mem_total_bytes"]:
         p.append(f"VM size {env['vm']['ncpu']} CPUs / {env['vm']['mem_total_bytes']} B")
     if env["containers"]["other_running"] != 0:
         p.append(f"{env['containers']['other_running']} non-harness containers running (Kubernetes?)")
@@ -81,7 +112,7 @@ def reference(out_dir: Path, env: dict, hashes: dict, strict: bool, sched_path: 
     """The phase-wide reference: created by the first real batch, then enforced.
     The commit is recorded but not compared: commit 2 changes HEAD by design."""
     ref_path = out_dir / "reference.json"
-    now = {"code": hashes, "mac_build": mac_build(env), "docker_desktop": env["docker_desktop"],
+    now = {"code": hashes, "host_build": host_build(env), "docker_desktop": env["docker_desktop"],
            "engine": env["docker"]["engine"],
            "runner": envinfo.code_hashes()["harness/batch.py"],
            "schedule": hashlib.sha256(sched_path.read_bytes()).hexdigest()[:16],
@@ -93,7 +124,7 @@ def reference(out_dir: Path, env: dict, hashes: dict, strict: bool, sched_path: 
         ref_path.write_text(json.dumps(now, indent=1))
         return now
     ref = json.loads(ref_path.read_text())
-    diffs = [k for k in ("code", "mac_build", "docker_desktop", "engine", "runner", "schedule")
+    diffs = [k for k in ("code", "host_build", "docker_desktop", "engine", "runner", "schedule")
              if ref.get(k) != now[k]]
     if diffs:
         sys.exit(f"refusing to start: differs from this phase's reference ({ref_path}): {diffs}")
@@ -136,12 +167,12 @@ def validate(rdir: Path, exit_code: int, batch: dict, ref: dict, strict: bool) -
     if strict:  # the test batch only exercises the code path
         env = r["environment"]
         reasons += [f"environment at start: {x}" for x in environment_problems(env)]
-        if mac_build(env) != ref["mac_build"]:
-            reasons.append(f"macOS build changed: {mac_build(env)}")
+        if host_build(env) != ref["host_build"]:
+            reasons.append(f"host build changed: {host_build(env)}")
         after = envinfo.snapshot()
         reasons += [f"environment after: {x}" for x in environment_problems(after)]
-        if mac_build(after) != ref["mac_build"]:
-            reasons.append(f"macOS build changed during the run: {mac_build(after)}")
+        if host_build(after) != ref["host_build"]:
+            reasons.append(f"host build changed during the run: {host_build(after)}")
     got = {f: r["environment"]["code_sha256"].get(f) for f in DATA_FILES}
     if got != ref["code"]:
         reasons.append("data-producing code differs from this phase's reference")
@@ -155,7 +186,11 @@ def validate(rdir: Path, exit_code: int, batch: dict, ref: dict, strict: bool) -
         if not any(e["kind"] == "fault_cleared" for e in ev):
             reasons.append("no fault_cleared event")
         fin = [e for e in ev if e["kind"] == "fault_final_stats"]
-        if not fin or any(fin[0]["readback"][s]["dropped"] for s in ("member_side", "host_side")):
+        if fin and "proxy" in fin[0]["readback"]:  # process backend: the proxy's own counters
+            px = fin[0]["readback"]["proxy"]
+            if px["queue_full"] or px["refused"]:
+                reasons.append(f"delay proxy: {px['queue_full']} full queues, {px['refused']} refused connections")
+        elif not fin or any(fin[0]["readback"][s]["dropped"] for s in ("member_side", "host_side")):
             reasons.append("netem drops, or no final netem statistics")
         role = r["fault"]["plan"].get("role_at_start")
     return not reasons, reasons, role
@@ -176,10 +211,12 @@ def late_send_windows(rdir: Path) -> int:
 
 
 def wait_for_quiet(max_wait_s: int = 900) -> dict:
-    """Scheduling only (no validity rule): before each run, wait until the Mac is
-    quiet (1-minute load < 3 and no single process above 40% CPU), at most
+    """Scheduling only (no validity rule): before each run, wait until the machine
+    is quiet (1-minute load < 3 and no single process above 40% CPU), at most
     max_wait_s. macOS runs maintenance jobs at night (Spotlight, malware scans,
-    media analysis) that would otherwise stall the load client."""
+    media analysis) that would otherwise stall the load client. On Linux, ps
+    reports each process's CPU share over its whole lifetime, not its current
+    share, so there the load average is the part of the test that reacts quickly."""
     t = time.time()
     while True:
         load1 = os.getloadavg()[0]
@@ -206,6 +243,8 @@ def run_slot(sched: dict, batch_name: str, slot: dict, attempt: int) -> tuple:
            "--rate", str(common["rate"]), "--workers", str(common["workers"]),
            "--duration", str(b["duration"]), "--seed", str(slot["seed"]), "--split", common["split"],
            "--snapshot-count", str(common["snapshot_count"]), "--run-id", run_id]
+    if "spin_ms" in common:  # absent in the Mac schedules, which keep the client's default
+        cmd += ["--spin-ms", str(common["spin_ms"])]
     if b["fault"] != "none":
         cmd += ["--top", str(b["top"]), "--ramp-scale", str(b["ramp_scale"])]
     t = time.time()
@@ -243,7 +282,8 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     ref = reference(out_dir, env, current_hashes(strict, sched_path), strict, sched_path)
     log = out_dir / f"batch-{batch_name}.jsonl"
-    caff = subprocess.Popen(["caffeinate", "-i", "-s", "-w", str(os.getpid())])
+    # Keep the Mac awake for the whole batch; a Linux server does not sleep.
+    caff = subprocess.Popen(["caffeinate", "-i", "-s", "-w", str(os.getpid())]) if ON_MAC else None
     try:
         invalid_total = 0
         for slot in batch["slots"]:
@@ -281,7 +321,8 @@ def main() -> None:
                     break
                 invalid_total += 1
     finally:
-        caff.terminate()
+        if caff:
+            caff.terminate()
     print(f"batch {batch_name} complete", flush=True)
 
 

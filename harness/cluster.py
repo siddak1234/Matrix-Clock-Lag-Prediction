@@ -1,11 +1,13 @@
-"""Start and stop a fresh 3-member etcd cluster and its helper containers (D4).
+"""Start and stop a fresh 3-member etcd cluster and its helpers (D4).
 
-Each member runs the official image, which is distroless: it has no shell and no
-entrypoint, so the container command starts with /usr/local/bin/etcd.
+Docker backend: each member runs the official image, which is distroless: it has
+no shell and no entrypoint, so the container command starts with /usr/local/bin/etcd.
+Process backend: see procctl.py.
 """
 import time
 
-from .config import (ETCD_IMAGE, HOST_PORT, MEMBER_IP, MEMBERS, NETWORK, PINGER,
+from . import procctl
+from .config import (BACKEND, ETCD_IMAGE, HOST_PORT, MEMBER_IP, MEMBERS, NETWORK, PINGER,
                      PINGER_IP, PREFIX, SUBNET, TC_HOST, TC_IMAGE, client_url, cname,
                      tc_helper)
 from .dockerctl import docker, http_get, parse_metrics
@@ -31,6 +33,8 @@ def member_args(member: str, token: str, snapshot_count: int) -> list:
 def teardown() -> list:
     """Remove every harness container and the network. Helpers that share a
     member's network namespace go first."""
+    if BACKEND == "process":
+        return procctl.teardown()
     names = [n for n in docker("ps", "-a", "--format", "{{.Names}}").stdout.split()
              if n.startswith(PREFIX)]
     helpers = [n for n in names if n.startswith(PREFIX + "tc-") or n == PINGER]
@@ -89,6 +93,12 @@ def start(token: str, snapshot_count: int, baseline_cpus: float, helpers: bool =
     t = time.monotonic()
     teardown()
     t_teardown = time.monotonic() - t
+    if BACKEND == "process":
+        info = procctl.start(token, snapshot_count)
+        waited = wait_ready()
+        return {**info, "baseline_cpus": None,
+                "seconds": {"teardown_before": round(t_teardown, 2), "ready_wait": round(waited, 2),
+                            "total_start": round(time.monotonic() - t, 2)}}
     docker("network", "create", "--subnet", SUBNET, NETWORK)
     args = {}
     for m in MEMBERS:

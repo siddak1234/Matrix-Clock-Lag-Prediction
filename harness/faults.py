@@ -1,4 +1,9 @@
-"""The two fault mechanisms: network delay (netem) and a CPU limit.
+"""The two fault mechanisms: network delay and a CPU limit.
+
+Process backend: the delay is set on the delay proxy (procctl.py, proxy/delayproxy.go),
+with the same meaning: severity is the one-way delay in whole milliseconds, applied
+to all of the member's traffic in each direction. There is no CPU-limit fault there.
+The rest of this text describes the Docker backend.
 
 Network delay (D6: all of the member's traffic, both directions).
 netem shapes outgoing traffic only, and this Docker Desktop kernel (6.12.76)
@@ -16,7 +21,8 @@ columns.
 """
 import re
 
-from .config import TC_HOST, cname, tc_helper
+from . import procctl
+from .config import BACKEND, TC_HOST, cname, tc_helper
 from .dockerctl import docker
 
 # netem's queue limit, in packets (default 1000). Raised so the queue never
@@ -29,6 +35,8 @@ _DROPPED = re.compile(r"dropped (\d+)")
 
 def host_veth(member: str) -> str:
     """Name of the host-side veth for a member's eth0 (matched by ifindex)."""
+    if BACKEND == "process":
+        return None  # no network devices: the proxy is addressed by member name
     idx = docker("exec", tc_helper(member), "cat", "/sys/class/net/eth0/iflink").stdout.strip()
     for line in docker("exec", TC_HOST, "ip", "-o", "link").stdout.splitlines():
         num, _, rest = line.partition(": ")
@@ -52,6 +60,8 @@ def _netem(container: str, dev: str, ms: int) -> dict:
 
 
 def set_delay(member: str, veth: str, ms: int, sides: tuple = ("member", "host")) -> dict:
+    if BACKEND == "process":
+        return procctl.set_delay(member, ms)
     out = {}
     if "member" in sides:
         out["member_side"] = _netem(tc_helper(member), "eth0", ms)
@@ -61,6 +71,8 @@ def set_delay(member: str, veth: str, ms: int, sides: tuple = ("member", "host")
 
 
 def show(member: str, veth: str) -> dict:
+    if BACKEND == "process":
+        return procctl.show(member)
     return {"member_side": _readback(docker("exec", tc_helper(member), "tc", "-s", "qdisc", "show",
                                             "dev", "eth0").stdout),
             "host_side": _readback(docker("exec", TC_HOST, "tc", "-s", "qdisc", "show",
@@ -70,6 +82,8 @@ def show(member: str, veth: str) -> dict:
 def clear_delay(member: str, veth: str) -> dict:
     """Remove both netem qdiscs (an error on a clean interface is tolerated),
     then read back what is left."""
+    if BACKEND == "process":
+        return procctl.set_delay(member, 0)
     out = {}
     for side, container, dev in (("member_side", tc_helper(member), "eth0"),
                                  ("host_side", TC_HOST, veth)):
@@ -80,6 +94,8 @@ def clear_delay(member: str, veth: str) -> dict:
 
 def set_cpus(member: str, cpus: float) -> dict:
     """Change a running member's CPU limit and read it back."""
+    if BACKEND == "process":
+        raise RuntimeError("the CPU-limit fault needs the Docker backend")
     docker("update", "--cpus", f"{cpus:.2f}", cname(member))
     nano = int(docker("inspect", "-f", "{{.HostConfig.NanoCpus}}", cname(member)).stdout.strip())
     return {"set_cpus": round(cpus, 2), "readback_nanocpus": nano}
