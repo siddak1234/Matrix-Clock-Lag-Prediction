@@ -166,3 +166,27 @@ One dated entry per session, oldest first: what ran, what changed, what was lear
   - A free Colab CPU machine cannot carry the experiment. The client, three members, the proxy and the collector share one core. Its run rate of 25 req/s is below the plan's minimum of 100, and at that rate a 20 ms delay holds back about one entry.
   - The archive in `colab/make_notebook.py` carried a timestamp, so its fingerprint changed on every build. It is now byte-reproducible.
 - **Next:** run the same probe on a GitHub-hosted runner with 4 CPUs (`.github/workflows/probe.yml`, on a push to a `probe/…` branch). Then bring the host, the request rate and each changed pin to the author.
+
+## 2026-12-17: Host probe on GitHub-hosted runners; a start-up race fixed; the lead check questioned
+
+- **Ran** (branch `probe/gha-host`, `.github/workflows/probe.yml`; results in `data/platform-2026-12-17/`; test runs only):
+  - Probe 1 (commit `3cd868c`; AWS, Intel Xeon 6975P-C, 4 CPUs as 2 cores × 2 threads, 15 GiB).
+    - Disk sync took 0.19 ms at the median. Settings of 1, 5, 10 and 20 ms added 2.1, 10.5, 20.5 and 40.4 ms to the round trip.
+    - All three client settings held 2,000 req/s. At 4,000 every request succeeded and only send-lag p99 failed (1.37–1.42 ms). The run rate by the Phase 1 rule is 1,000 req/s, with 1 worker and a 2 ms spin.
+    - Both 180 s test runs were valid: 180,000 of 180,000 requests, send-lag p99 0.07–0.09 ms.
+  - Probe 2 (the same commit, re-run; Azure, AMD EPYC 9V74). Calibration matched within 0.4 ms and the first ladder held 2,000 req/s. A cluster start then failed with "delay proxy not answering".
+  - Probe 3 (commit `b501660`; AWS, Intel Xeon 6975P-C). Same result as probe 1, and both test runs were valid.
+- **Fixed** (`b501660`):
+  - Teardown counted a killed process as gone once its main thread was a zombie. Its other threads could still hold the listening ports, so the next start could fail to bind. In the local container, ports were still held after 6 of 60 teardowns; after the fix, after 0 of 150.
+  - Start now waits until every fixed port can be bound and records the wait. A proxy that exits at start is reported with its own log. Each run records the host's outgoing port range and the runner image.
+- **Learned:**
+  - GitHub's documentation (read 17 Dec 2026): a public repository's standard Linux runner has 4 CPUs and 16 GB at no charge, and a job may run 6 hours. Every job is a fresh machine on AWS or Azure, with no free way to choose the cloud or chip. Logs and artifacts last at most 90 days, and any signed-in user can read them.
+  - The runner's outgoing port range is 32768–60999, so the harness's fixed ports lie outside it.
+  - A five-reviewer check of the move is saved in `data/platform-2026-12-17/gha-plan-check.json`. Its main finding concerns the lead check, not the host:
+    - The fault delays the member's client traffic too (D6), so writes through that member slow by about 4 times the delay as soon as the ramp starts.
+    - In probe 1's fault-free test run, the 99.9th percentile of latency was 5.55 ms against a median of 0.87 ms. Impact is therefore expected near 2 ms of delay, 5–10 s after the fault begins.
+    - The gap grows about 1 entry per ms of delay at 1,000 req/s, and the fault-free gap reached 8 entries in that run. It is expected to leave the band near 9 ms of delay, tens of seconds later.
+    - So "no lead" is the expected result of Phase 2 as pinned. This rests on one fault-free test run, the calibration and the ramp arithmetic. No gap, latency or lead of any fault run was read.
+  - The same check lists what a Phase 2 run on this host would need: a CPU pin and a schedule for 1,000 req/s; a rule for the baseline-before-faults order inside one job (P16) and for reruns; a rate-relative late-send count (P13); proxy-health checks in place of netem drops; and a baseline command that stops the job on a STOP decision.
+- **Deviation:** none in force. No pin has changed.
+- **Next:** the author decides whether to run Phase 2 as pinned on this host or to redesign the fault first. The changed pins follow that decision.
